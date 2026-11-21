@@ -2,12 +2,36 @@
 # HTTPS certificate by itself (ports 80 and 443 must be open). Same layout as production: one
 # host for the backend, the dashboard and Mock Stride. After editing this file run:
 #   docker compose -f docker-compose.prod.yml up -d --force-recreate caddy
+# HTTP/1.1 and HTTP/2 only (2026-11-21): staff saw dashboard requests that never finished; the
+# lost ones were on HTTP/3 (QUIC over UDP), which some office networks drop part-way.
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
 demo.aibolt.ai {
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		-Server
+	}
+
+	# Compress API answers and pages (2026-11-21): the dashboard's 20 s snapshot poll went out as
+	# ~224 KB of plain JSON. Streams (the assistant's event stream) are left as they are.
+	encode {
+		zstd
+		gzip
+		match {
+			header Content-Type application/json*
+			header Content-Type text/html*
+			header Content-Type text/css*
+			header Content-Type text/plain*
+			header Content-Type application/javascript*
+			header Content-Type text/javascript*
+			header Content-Type image/svg+xml*
+		}
 	}
 
 	request_body /api/v1/dashboard/assistant {
