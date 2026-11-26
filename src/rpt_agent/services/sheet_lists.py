@@ -237,17 +237,17 @@ def build_plan(offerings: list[tuple[str, str]], *, leads: dict[str, Any],
             f'IFERROR(TRANSPOSE(FILTER({pairs[1]},{pairs[0]}={where})),""))', formula=True))
     requests.append(_cells(lists_id, 0, row_count, HELPER_COL, col_count, helper))
 
+    # Drop-downs as updateCells, not setDataValidation: setDataValidation skips rows a filter
+    # hides, so a staff filter left those rows on the old rules (demo Sheet1, 2026-11-26).
     lists_ref = _quote(LISTS_TAB)
-    requests.append({"setDataValidation": {
-        "range": _grid(leads_id, first - 1, last, loc, loc + 1),
-        "rule": _one_of(f"={lists_ref}!$C$2:$C${len(clinics) + 1}",
-                        "Pick a clinic. The list comes from the database.")}})
+    clinic_rule = _one_of(f"={lists_ref}!$C$2:$C${len(clinics) + 1}",
+                          "Pick a clinic. The list comes from the database.")
+    requests.append(_rules(leads_id, first, loc, [clinic_rule] * (last - first + 1)))
     end_letter = column_letter(col_count - 1)
-    for number in range(first, last + 1):
-        requests.append({"setDataValidation": {
-            "range": _grid(leads_id, number - 1, number, case, case + 1),
-            "rule": _one_of(f"={lists_ref}!$E${number}:${end_letter}${number}",
-                            "Only the services this row's Location offers.")}})
+    requests.append(_rules(leads_id, first, case, [
+        _one_of(f"={lists_ref}!$E${number}:${end_letter}${number}",
+                "Only the services this row's Location offers.")
+        for number in range(first, last + 1)]))
 
     # Our earlier rule(s) out (highest index first, so the others keep theirs), the new one in.
     for index in sorted(_our_rules(leads), reverse=True):
@@ -350,6 +350,14 @@ def _cells(sheet: int, row0: int, row1: int, col0: int, col1: int,
            rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {"updateCells": {"range": _grid(sheet, row0, row1, col0, col1), "rows": rows,
                             "fields": "userEnteredValue"}}
+
+
+def _rules(sheet: int, first: int, column: int, rules: list[dict[str, Any]]) -> dict[str, Any]:
+    """One drop-down rule per row of one column, from row `first` (1-based) down."""
+    return {"updateCells": {
+        "range": _grid(sheet, first - 1, first - 1 + len(rules), column, column + 1),
+        "rows": [{"values": [{"dataValidation": rule}]} for rule in rules],
+        "fields": "dataValidation"}}
 
 
 def _one_of(formula: str, message: str) -> dict[str, Any]:

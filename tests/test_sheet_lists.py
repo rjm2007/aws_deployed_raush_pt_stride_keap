@@ -66,6 +66,20 @@ def _of(requests, kind):
     return [r[kind] for r in requests if kind in r]
 
 
+def _drop_downs(requests):
+    """Each row's drop-down as {"range", "rule"}, read back from the updateCells requests."""
+    out = []
+    for cells in _of(requests, "updateCells"):
+        if cells["fields"] != "dataValidation":
+            continue
+        g = cells["range"]
+        for offset, row in enumerate(cells["rows"]):
+            out.append({"range": {**g, "startRowIndex": g["startRowIndex"] + offset,
+                                  "endRowIndex": g["startRowIndex"] + offset + 1},
+                        "rule": row["values"][0]["dataValidation"]})
+    return out
+
+
 def _cells_at(requests, column):
     return next(c for c in _of(requests, "updateCells") if c["range"]["startColumnIndex"] == column)
 
@@ -103,8 +117,9 @@ def test_each_case_cell_drops_down_its_own_rows_services():
     book = FakeBook()
     _run(book)
     reqs = book.updates[0]
-    rules = _of(reqs, "setDataValidation")
-    location, cases = rules[0], rules[1:]
+    rules = _drop_downs(reqs)
+    location = rules[0]
+    cases = [r for r in rules if r["range"]["startColumnIndex"] == 6]
     assert location["range"]["startColumnIndex"] == 5
     assert location["rule"]["condition"]["values"][0]["userEnteredValue"] == "='Lists'!$C$2:$C$4"
     assert [c["range"]["startRowIndex"] for c in cases] == [2, 3, 4, 5]
@@ -180,8 +195,8 @@ def test_rows_capped_and_moved_columns_followed():
     book = FakeBook(rows=10_000, header=header)
     out = _run(book)
     assert out["rows"] == f"3-{sheet_lists.MAX_ROWS}"
-    rules = _of(book.updates[0], "setDataValidation")
-    assert rules[0]["range"]["startColumnIndex"] == 3 and rules[1]["range"]["startColumnIndex"] == 2
+    rules = _drop_downs(book.updates[0])
+    assert rules[0]["range"]["startColumnIndex"] == 3 and rules[-1]["range"]["startColumnIndex"] == 2
 
 
 def test_tab_name_with_quote_is_escaped():
@@ -225,3 +240,14 @@ def test_tick_runs_at_start_then_hourly_and_never_raises(monkeypatch):
     assert len(calls) == 3
     tick(SimpleNamespace(sheet_sync_enabled=False), clock=lambda: 1e9)
     assert len(calls) == 3
+
+
+def test_drop_downs_reach_rows_a_filter_hides():
+    # setDataValidation skips rows hidden by a filter (demo Sheet1 had a Gender filter hiding rows
+    # 3-16, 2026-11-26), so every rule goes in as cells: one request per column, every row.
+    book = FakeBook()
+    _run(book)
+    reqs = book.updates[0]
+    assert not _of(reqs, "setDataValidation")
+    rows = [r["range"]["startRowIndex"] for r in _drop_downs(reqs) if r["range"]["startColumnIndex"] == 6]
+    assert rows == list(range(2, 6))
