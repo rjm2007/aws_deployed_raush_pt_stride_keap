@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dtime
+from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -75,6 +76,12 @@ class Job:
     service_aliases: str = ""
     # "yes" / "no": Elliot offers a live transfer only while the front desk is open (2026-10-29).
     front_desk_open: str = "no"
+    # The clinic directory from the database (services/clinic_directory.py, 2026-11-26): every
+    # clinic's address, phone, front desk hours, services and therapists; what each clinic offers;
+    # the therapists for this lead's clinic and service. Never hard-coded in the prompt.
+    clinic_directory: str = ""
+    clinic_services: str = ""
+    clinic_therapists: str = ""
 
 
 @dataclass(frozen=True)
@@ -428,7 +435,8 @@ def next_due_soon(conn, lead_id: str) -> datetime | None:
 
 
 def claim_jobs(trace: WorkflowTrace, limit: int = 20) -> list[Job]:
-    from .services.front_desk import front_desk_open_word  # local: services import the worker
+    from .services.clinic_directory import load_directory  # local: services import the worker
+    from .services.front_desk import front_desk_open_word
     from .services.slot_booking import call_case_variables  # local: avoids an import cycle
 
     trace.log("database_operation_started", operation="claim_due_events")
@@ -443,9 +451,11 @@ def claim_jobs(trace: WorkflowTrace, limit: int = 20) -> list[Job]:
             CLAIM_SQL, {"limit": limit, "test_mode": get_settings().test_mode}
         ).fetchall()
         jobs = []
+        # One directory read per practice per tick, not one per lead.
+        directories: dict[int, Any] = {}
         for row in rows:
             context = conn.execute(
-                "select l.full_name,l.phone_e164,ps.vapi_assistant_id,ps.vapi_phone_number_id,"
+                "select l.practice_id,l.full_name,l.phone_e164,ps.vapi_assistant_id,ps.vapi_phone_number_id,"
                 "ps.booking_link_url,l.date_of_birth,ps.stride_case_title,ps.stride_location_id,"
                 "l.location,l.lead_type,mt.body,ps.holidays "
                 "from leads l "
@@ -454,6 +464,11 @@ def claim_jobs(trace: WorkflowTrace, limit: int = 20) -> list[Job]:
                 "where l.id=%s limit 1",
                 (row["cadence_step_id"], row["lead_id"]),
             ).fetchone()
+            practice_id = context["practice_id"]
+            if practice_id not in directories:
+                directories[practice_id] = load_directory(conn, practice_id)
+            directory = directories[practice_id]
+            location, case = context["location"] or "", context["lead_type"] or ""
             jobs.append(Job(
                 row["id"], str(row["lead_id"]), row["channel"], context["phone_e164"],
                 context["full_name"], context["body"], context["booking_link_url"], row["day_offset"],
@@ -468,8 +483,11 @@ def claim_jobs(trace: WorkflowTrace, limit: int = 20) -> list[Job]:
                 context["location"] or "",
                 context["lead_type"] or "",
                 **(call_case_variables(conn, str(row["lead_id"])) if row["channel"] == "call" else {}),
-                # Claimed and dialled in the same tick, so "now" is the moment of the call.
-                front_desk_open=front_desk_open_word(context["location"], holidays=context.get("holidays")),
+                **(directory.call_variables(location, case) if row["channel"] == "call" else {}),
+                # Claimed and dialled in the same tick, so "now" is the moment of the call. An
+                # unknown clinic gets the default clinic's front desk (booking_locations.is_default).
+                front_desk_open=front_desk_open_word(directory.clinic_or_default(location),
+                                                     holidays=context.get("holidays")),
             ))
     trace.log("database_operation_completed", operation="claim_due_events", job_count=len(jobs))
     return jobs
@@ -508,6 +526,11 @@ def dispatch_job(trace: WorkflowTrace, job: Job, providers: ProviderClients) -> 
                     # Offer a live transfer only when "yes" (front desk hours of the lead's clinic,
                     # services/front_desk.py); "no" = say the front desk will call them.
                     "front_desk_open": job.front_desk_open,
+                    # From the database (services/clinic_directory.py): the agent answers clinic
+                    # questions and which clinic offers which service only from these.
+                    "clinic_directory": job.clinic_directory,
+                    "clinic_services": job.clinic_services,
+                    "clinic_therapists": job.clinic_therapists,
                     # Read back for the patient to confirm ("August 9, 1990"), never asked cold.
                     "date_of_birth_spoken": (
                         f"{job.date_of_birth:%B} {job.date_of_birth.day}, {job.date_of_birth.year}"

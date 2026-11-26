@@ -17,7 +17,7 @@ from .db import get_pool, record_integration_event, transaction
 from .observability import WorkflowTrace, configure_logging
 from .retry import retry_delay_seconds
 from .security import n8n_sheet_headers
-from .services import sheet_direct
+from .services import sheet_direct, sheet_lists
 from .services.google_sheet import (
     SheetBackend,
     SheetGrid,
@@ -460,6 +460,7 @@ def main() -> None:
 
                     backend = GoogleSheetBackend(settings)
                 run_direct_tick(backend)
+                sheet_lists.tick(settings)  # DB-driven Location/Case drop-downs, hourly
             else:
                 run_sheet_sync_tick()
         except Exception:

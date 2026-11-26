@@ -208,7 +208,8 @@ def load_lead_context(
                 conn, practice_id, lead_ids=[str(r["id"]) for r in leads if r["practice_id"] == practice_id],
             )
             appointments += [
-                {key: record[key] for key in _APPOINTMENT_FIELDS} for record in records
+                {**{key: record[key] for key in _APPOINTMENT_FIELDS},
+                 "_zone": record.get("timezone")} for record in records
             ]
         appointments.sort(key=lambda item: item["start_utc"], reverse=True)
         kept: dict[str, int] = defaultdict(int)
@@ -217,7 +218,9 @@ def load_lead_context(
             kept[str(item["lead_id"])] += 1
             if kept[str(item["lead_id"])] <= 20:
                 newest.append(item)
-        appointments = newest
+        # A visit reads in its own clinic's zone (booking_locations.timezone), with that zone's
+        # abbreviation: a New York clinic's 9:00 AM was given as "6:00 AM PT" (breaker, 2026-11-26).
+        appointments = [_visit_times(item) for item in newest]
         history = _query(
             conn,
             "select * from (select h.lead_id,h.from_status,h.to_status,h.reason,h.source,h.changed_at,"
@@ -405,6 +408,21 @@ def _clinic_value(value: Any) -> str:
     if isinstance(value, datetime) and value.tzinfo is not None:
         return value.astimezone(CLINIC_ZONE).strftime("%a %Y-%m-%d %I:%M %p PT")
     return str(value)
+
+
+def _visit_times(item: dict[str, Any]) -> dict[str, Any]:
+    zone_name = item.pop("_zone", None)
+    try:
+        zone = ZoneInfo(zone_name) if zone_name else CLINIC_ZONE
+    except (KeyError, ValueError):  # an unknown zone name: the practice clock, never a crash
+        zone = CLINIC_ZONE
+    for key, label in (("start_utc", "starts"), ("end_utc", "ends")):
+        value = item.pop(key, None)
+        if isinstance(value, datetime) and value.tzinfo is not None:
+            local = value.astimezone(zone)
+            value = f"{local:%a %Y-%m-%d %I:%M %p} {local:%Z}"
+        item[label] = value  # clinic wall time, not UTC: the key says so
+    return item
 
 
 def _agent_request(

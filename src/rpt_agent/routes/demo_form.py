@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..config import get_settings
 from ..parsing import parse_flexible_date
-from ..services.demo_form import DemoFormError, start_demo_lead
+from ..services.demo_form import DemoFormError, options, start_demo_lead
 
 router = APIRouter(prefix="/api/v1/demo-form", tags=["demo"])
 
@@ -63,6 +63,8 @@ class DemoLead(BaseModel):
     date_of_birth: date
     # A case type name (Physical Therapy, Physical Therapy - Pelvic, ...); none = DEMO_FORM_LEAD_TYPE.
     case_type: str | None = Field(default=None, max_length=80)
+    # A clinic name from GET /options; none = the practice's default clinic (database).
+    location: str | None = Field(default=None, max_length=80)
     contact_consent: Literal[True]
 
     @field_validator("first_name", "last_name")
@@ -73,7 +75,7 @@ class DemoLead(BaseModel):
             raise ValueError("must not be blank")
         return value
 
-    @field_validator("case_type")
+    @field_validator("case_type", "location")
     @classmethod
     def optional_text(cls, value: str | None) -> str | None:
         value = " ".join((value or "").split())
@@ -97,6 +99,16 @@ class DemoLead(BaseModel):
         return value
 
 
+@router.get("/options", dependencies=[Depends(require_demo_form)])
+async def demo_form_options():
+    """Clinics and the services each offers (from the database), for the form's drop-downs:
+    {"clinics": [{"name", "is_default", "services": [names]}]}."""
+    try:
+        return await run_in_threadpool(options)
+    except DemoFormError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
 @router.post("/leads", status_code=201, dependencies=[Depends(require_demo_form)])
 async def create_demo_lead(payload: DemoLead):
     national = national_number(payload.country_code, payload.phone)
@@ -112,6 +124,7 @@ async def create_demo_lead(payload: DemoLead):
             phone_original=f"{payload.country_code} {payload.phone.strip()}",
             date_of_birth=payload.date_of_birth,
             case_type=payload.case_type,
+            location=payload.location,
         )
     except DemoFormError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

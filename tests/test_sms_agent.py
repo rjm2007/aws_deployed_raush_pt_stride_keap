@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from datetime import time as dtime
 
+import clinic_fixture
 import pytest
 
 from rpt_agent.config import get_settings
@@ -424,6 +425,8 @@ class FakeConn:
                 if "from practices" in sql:
                     return {"id": 1, "holidays": [], "booking_link_url": "https://book.example/x",
                             "services": "Physical Therapy", "service_aliases": None}
+                if "with clinics as" in sql:  # clinic_directory.DIRECTORY_SQL
+                    return clinic_fixture.row("America/Los_Angeles")
                 return None
         conn.last = sql
         return Rows()
@@ -473,6 +476,32 @@ def test_reply_sandbox_front_desk_auto_uses_the_clock(monkeypatch):
     reply_sandbox(setup=SandboxSetup(clock=datetime(2026, 11, 9, 10, 0)),  # noqa: DTZ001 - local time
                   history=[Turn("patient", "hi", None)], client=client)
     assert "Front desk open now: yes" in client.responses.requests[0]["input"][1]["content"]
+
+
+def test_reply_sandbox_reads_the_clinics_from_the_database(monkeypatch):
+    # Owner, 2026-11-26: addresses, hours, services and therapists reach the model from the
+    # database, and the tool choices are the database's clinics.
+    conn = FakeConn()
+
+    @contextmanager
+    def fake_transaction():
+        yield conn
+    monkeypatch.setattr(sms_agent, "transaction", fake_transaction)
+    monkeypatch.setattr(sms_agent, "load_tools", lambda: [{
+        "type": "function", "name": "find_times", "description": "", "parameters": {
+            "type": "object", "properties": {"clinic": {"type": ["string", "null"]}}}}])
+    client = FakeClient(text("Hi!"))
+    reply_sandbox(setup=SandboxSetup(clinic="Laguna Niguel", clock=datetime(2026, 11, 9, 10, 0)),  # noqa: DTZ001
+                  history=[Turn("patient", "hi", None)], client=client)
+    request = client.responses.requests[0]
+    context = request["input"][1]["content"]
+    assert ("  - Laguna Niguel: 30100 Town Center Drive, Suite YZ, Laguna Niguel, CA 92677. Phone "
+            "(949) 276-5401. Front desk Mon-Fri 7:00 AM-7:00 PM, Sat 7:00 AM-1:30 PM, Sun closed. "
+            "Services: Physical Therapy - Pelvic. Therapists: Priya Desai (PT), Marcus Hill (PT).") in context
+    assert "clinic time (PST)" in context and "- Clinic UTC offset: -08:00 until Mar 13 2027" in context
+    find = next(t for t in request["tools"] if t["name"] == "find_times")
+    assert find["parameters"]["properties"]["clinic"]["enum"] == [
+        "Laguna Niguel", "Dana Point", "Mission Viejo", None]
 
 
 def test_sandbox_lead_new_person_and_statuses():

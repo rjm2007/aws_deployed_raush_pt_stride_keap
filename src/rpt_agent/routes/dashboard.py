@@ -15,6 +15,12 @@ from ..observability import WorkflowTrace
 from ..parsing import parse_flexible_date
 from ..security import DashboardActor, require_dashboard_auth
 from ..services import appointment_views, lead_list
+from ..services.clinic_directory import (
+    CASE_NOT_OFFERED,
+    clinics_payload,
+    load_directory,
+    not_offered_refusal,
+)
 from ..services.keap_sync_status import keap_sync_status
 from ..services.lead_actions import _replay_stored_response
 from ..services.lead_review import (
@@ -192,10 +198,11 @@ class LeadCreate(BaseModel):
     date_of_birth: date
     referred_by: str | None = Field(default=None, max_length=200)
     lead_type: str = Field(min_length=1, max_length=200)
-    location: Literal["Dana Point", "Laguna Niguel", "Mission Viejo"]
+    # Any active clinic in booking_locations (checked in the handler; GET /clinics lists them).
+    location: str = Field(min_length=1, max_length=80)
     contact_consent: Literal[True]
 
-    @field_validator("first_name", "last_name", "lead_type")
+    @field_validator("first_name", "last_name", "lead_type", "location")
     @classmethod
     def required_text(cls, value: str) -> str:
         value = value.strip()
@@ -1054,6 +1061,18 @@ def dashboard_stride_patient(stride_id: int, actor: Actor):
     return found
 
 
+@router.get("/clinics")
+def dashboard_clinics(actor: Actor):
+    """The clinic directory from the database: every active clinic with its address, phone, time
+    zone, the services it offers and who does what there, plus every active service."""
+    with transaction() as conn:
+        conn.execute("set transaction read only")
+        practice = conn.execute("select id from practices where slug='rausch-pt'").fetchone()
+        if not practice:
+            raise HTTPException(status_code=503, detail="practice is not configured")
+        return clinics_payload(load_directory(conn, practice["id"]))
+
+
 @router.post("/leads", status_code=201)
 def create_dashboard_lead(payload: LeadCreate, actor: Actor):
     if not get_settings().dashboard_lead_create_enabled:
@@ -1083,6 +1102,16 @@ def create_dashboard_lead(payload: LeadCreate, actor: Actor):
         if existing:
             lead_id = existing["id"]
         else:
+            # Clinic and service from the database (owner, 2026-11-26): an unknown clinic or a
+            # service that clinic does not offer is refused before anything is written.
+            directory = load_directory(conn, practice["id"])
+            clinic = directory.clinic(payload.location)
+            if not clinic:
+                raise HTTPException(status_code=422, detail="location is not one of our clinics")
+            refused = directory.not_offered(clinic.name, payload.lead_type)
+            if refused:
+                raise HTTPException(status_code=422, detail={"code": CASE_NOT_OFFERED,
+                                                             "message": refused})
             inserted = conn.execute(
                 "insert into leads(practice_id,source_system,external_referral_id,first_name,"
                 "last_name,full_name,phone_e164,phone_original,email,date_of_birth,timezone,"
@@ -1107,7 +1136,7 @@ def create_dashboard_lead(payload: LeadCreate, actor: Actor):
                     f"dashboard:{payload.idempotency_key}",
                     payload.lead_type,
                     payload.referred_by.strip() if payload.referred_by else None,
-                    payload.location,
+                    clinic.name,
                     actor.display_name or actor.user_id,
                     synthetic,
                     test_run_id,
@@ -1137,7 +1166,7 @@ def create_dashboard_lead(payload: LeadCreate, actor: Actor):
                 str(lead_id),
                 {
                     "lead_type": payload.lead_type,
-                    "location": payload.location,
+                    "location": clinic.name,
                     "owner_user_id": actor.user_id,
                     "cadence_events": event_count,
                 },
@@ -1609,8 +1638,8 @@ def move_lead_stage(lead_id: UUID, payload: StageMove, actor: Actor):
     """
     with transaction() as conn:
         lead = conn.execute(
-            "select id,practice_id,status,cadence_state,needs_review,call_opt_out,sms_opt_out "
-            "from leads where id=%s for update",
+            "select id,practice_id,status,cadence_state,needs_review,call_opt_out,sms_opt_out,"
+            "location,lead_type from leads where id=%s for update",
             (lead_id,),
         ).fetchone()
         if not lead:
@@ -1638,6 +1667,12 @@ def move_lead_stage(lead_id: UUID, payload: StageMove, actor: Actor):
 
         restarted = 0
         if payload.stage == "new":
+            # The same rule as a Sheet Restart: a clinic that no longer offers the lead's case is
+            # never restarted (breaker, 2026-11-26: the board restarted what the Sheet refused). The
+            # sentence is the whole detail, so the board's notice shows it as written.
+            if refused := not_offered_refusal(conn, lead["practice_id"], lead.get("location"),
+                                              lead.get("lead_type")):
+                raise HTTPException(status_code=422, detail=refused)
             if lead["call_opt_out"] and lead["sms_opt_out"]:
                 raise HTTPException(
                     status_code=409, detail="this lead has opted out of every channel"

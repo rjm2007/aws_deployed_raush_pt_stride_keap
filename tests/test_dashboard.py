@@ -3,6 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+import clinic_fixture
 import pytest
 from fastapi.testclient import TestClient
 
@@ -186,6 +187,8 @@ class CreateLeadConnection:
     def execute(self, sql, params=None):
         if "from practices where slug='rausch-pt'" in sql:
             return Result([{"id": 1, "timezone": "America/Los_Angeles"}])
+        if "with clinics as" in sql:  # clinic_directory.DIRECTORY_SQL
+            return Result([clinic_fixture.row()])
         if "source_system='dashboard'" in sql:
             return Result([])
         if "phone_e164=%s and id<>%s" in sql:
@@ -1793,3 +1796,88 @@ def test_a_step_skipped_while_the_patient_texted_has_its_own_activity_line():
         ("Call skipped: patient was texting with Elliot", "calls", at),
         ("Text skipped: patient was texting with Elliot", "messages", at),
     ]
+
+
+# --- clinics from the database (owner, 2026-11-26) ---------------------------------------------------
+
+STAFF = {"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "admin",
+         "X-Dashboard-User-Name": "Admin", "X-Dashboard-User-Role": "super_admin"}
+
+
+@pytest.fixture
+def create_env(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_API_TOKEN", "x" * 32)
+    monkeypatch.setenv("DASHBOARD_LEAD_CREATE_ENABLED", "true")
+    get_settings.cache_clear()
+    connection = CreateLeadConnection()
+
+    @contextmanager
+    def fake_transaction():
+        yield connection
+
+    monkeypatch.setattr(dashboard_routes, "transaction", fake_transaction)
+    monkeypatch.setattr(dashboard_routes, "materialize_cadence", lambda *args: 8)
+    yield connection
+    get_settings.cache_clear()
+
+
+def _new_lead(location, lead_type):
+    return TestClient(app).post("/api/v1/dashboard/leads", headers=STAFF, json={
+        "idempotency_key": "lead-create-clinic", "first_name": "Asha", "last_name": "Rao",
+        "phone": "5555550101", "date_of_birth": "1990-01-16", "lead_type": lead_type,
+        "location": location, "contact_consent": True})
+
+
+def test_a_lead_for_a_service_its_clinic_does_not_offer_is_refused(create_env):
+    response = _new_lead("Laguna Niguel", "Physical Therapy")
+    assert response.status_code == 422
+    assert response.json()["detail"] == {
+        "code": "case_not_offered_at_location",
+        "message": "Laguna Niguel only offers Physical Therapy - Pelvic. Physical Therapy is offered "
+                   "at Dana Point and Mission Viejo."}
+    assert create_env.created_owner is None  # nothing written
+
+
+def test_a_clinic_not_in_the_database_is_refused_and_a_new_one_is_accepted(create_env):
+    assert _new_lead("Irvine", "Physical Therapy").status_code == 422
+    # Any clinic the database has, any case: no list of names in the code (was a Literal).
+    response = _new_lead("laguna niguel", "pelvic floor")
+    assert response.status_code == 201, response.json()
+    assert create_env.created_owner == "Admin"
+
+
+def test_dashboard_clinics_lists_the_directory(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_API_TOKEN", "x" * 32)
+    get_settings.cache_clear()
+
+    class Conn:
+        def execute(self, sql, params=None):
+            if "from practices" in sql:
+                return Result([{"id": 1}])
+            if "with clinics as" in sql:
+                return Result([clinic_fixture.row()])
+            return Result([])
+
+    @contextmanager
+    def fake_transaction():
+        yield Conn()
+
+    monkeypatch.setattr(dashboard_routes, "transaction", fake_transaction)
+    try:
+        assert TestClient(app).get("/api/v1/dashboard/clinics").status_code == 401
+        body = TestClient(app).get("/api/v1/dashboard/clinics", headers=STAFF).json()
+    finally:
+        get_settings.cache_clear()
+    assert [c["name"] for c in body["clinics"]] == ["Laguna Niguel", "Dana Point", "Mission Viejo"]
+    laguna = body["clinics"][0]
+    assert laguna == {
+        "id": 101, "name": "Laguna Niguel", "is_default": True,
+        "address": "30100 Town Center Drive, Suite YZ, Laguna Niguel, CA 92677",
+        "phone": "(949) 276-5401", "timezone": "America/New_York",
+        "services": [{"id": 2, "name": "Physical Therapy - Pelvic"}],
+        "therapists": [
+            {"id": 11, "name": "Priya Desai", "credentials": "PT", "services": ["Physical Therapy - Pelvic"]},
+            {"id": 12, "name": "Marcus Hill", "credentials": "PT", "services": ["Physical Therapy - Pelvic"]},
+        ]}
+    assert body["services"] == [{"id": 1, "name": "Physical Therapy"},
+                                {"id": 2, "name": "Physical Therapy - Pelvic"}]

@@ -59,8 +59,15 @@ def process_pending_integrations(
         notifications = conn.execute(
             "select n.id,n.lead_id,n.appointment_id,n.notification_type,n.payload,n.attempts,"
             "l.phone_e164,l.first_name,a.start_utc,bl.name as location_name,"
-            "coalesce(ps.stride_location_timezone,l.timezone,'America/Los_Angeles') "
-            "as stride_location_timezone from notification_log n join leads l on l.id=n.lead_id "
+            "coalesce(bl.timezone,ps.stride_location_timezone,l.timezone,'America/Los_Angeles') "
+            "as stride_location_timezone,"
+            # The clinic's phone (migration 059): the visit's clinic, else the lead's, else the
+            # practice default clinic's; CLINIC_FRONT_DESK_PHONE only when none is on file.
+            "coalesce(nullif(bl.phone,''),(select x.phone from booking_locations x "
+            "where x.practice_id=l.practice_id and x.is_active and coalesce(x.phone,'')<>'' "
+            "and (lower(x.name)=lower(trim(l.location)) or x.is_default) "
+            "order by (lower(x.name)=lower(trim(l.location))) desc nulls last limit 1)) as clinic_phone "
+            "from notification_log n join leads l on l.id=n.lead_id "
             "left join appointments a on a.id=n.appointment_id "
             "left join booking_locations bl on bl.id=a.booking_location_id "
             "join practice_settings ps on ps.practice_id=l.practice_id "
@@ -88,6 +95,7 @@ def process_pending_integrations(
             )
     for row in notifications:
         try:
+            phone = row.get("clinic_phone") or get_settings().clinic_front_desk_phone
             greeting = f"Hi {row['first_name']}, " if row["first_name"] else ""
             if row["notification_type"] == "sms_booking_link":
                 link = (row["payload"] or {}).get("booking_link_url", "")
@@ -102,7 +110,7 @@ def process_pending_integrations(
                     f"session anytime using this link:\n\n{link}\n\n"
                     "If you have any trouble scheduling, have questions about which service "
                     "to choose, or don't see a time that works for you, please call us at "
-                    "949-276-5401 and our team will be happy to help.\n\n"
+                    f"{phone} and our team will be happy to help.\n\n"
                     "Kind regards,\nThe Rausch PT & Wellness Team\n\n"
                     "Reply STOP to opt out."
                 )
@@ -115,7 +123,7 @@ def process_pending_integrations(
                 where = f" at our {row['location_name']} office" if row.get("location_name") else ""
                 body = (
                     f"{greeting}your Rausch PT appointment is confirmed for {when}{where}. "
-                    "Call 949-276-5401 with questions. Reply STOP to opt out."
+                    f"Call {phone} with questions. Reply STOP to opt out."
                 )
             sid = providers.send_sms(trace, row["phone_e164"], body)
             # The message has left Twilio, so recording that fact comes first and

@@ -71,8 +71,10 @@ def env(monkeypatch):
         "booking_link_url) values(%s,'America/New_York',true,%s)", (practice, LINK),
     )
     location = conn.execute(
-        "insert into booking_locations(practice_id,name,stride_location_id,timezone) "
-        "values(%s,'Laguna Niguel',3170,'America/New_York') returning id", (practice,),
+        "insert into booking_locations(practice_id,name,stride_location_id,timezone,address_1,city,"
+        "state,zip,is_default) values(%s,'Laguna Niguel',3170,'America/New_York',"
+        "'30100 Town Center Drive, Suite YZ','Laguna Niguel','CA','92677',true) returning id",
+        (practice,),
     ).fetchone()["id"]
     case_type = conn.execute(
         "insert into case_types(practice_id,name,stride_appointment_type_id,duration_minutes,"
@@ -188,8 +190,10 @@ def test_book_after_card_and_yes_books_with_source_sms_and_no_second_text(env):
     result = call_tool(tools, "book_visit", BOOK)
     assert result.code == "BOOKED", result.output
     [text] = result.fixed_texts
+    # The address is the clinic's database row (migration 059).
     assert text.startswith("You're all set, Rpt! Tuesday, June 16 at 9:00 AM with Thao Nguyen at "
-                           "our Laguna Niguel office (30100 Town Center Drive")
+                           "our Laguna Niguel office (30100 Town Center Drive, Suite YZ, Laguna "
+                           "Niguel, CA 92677).")
     appointment = env.one("select booking_source,state,call_id from appointments where lead_id=%s",
                           lead_id)
     assert appointment == {"booking_source": "sms", "state": "scheduled",
@@ -921,17 +925,20 @@ def test_no_therapist_at_the_clinic_names_the_clinics_that_offer_it(env):
     env.db.execute("insert into booking_locations(practice_id,name,stride_location_id,timezone) "
                    "values(%s,'Dana Point',3171,'America/New_York')", (env.practice_id,))
     env.open_and_sync()
+    # The database's sentence (clinic_directory, 2026-11-26), then "Offered at" for the prompt.
     offered = ("Offered at: Laguna Niguel. Ask if one of those works.")
     lead_id = env.lead()
     live = call_tool(env.live(lead_id, [Turn("patient", "dana point?", None)]), "find_times",
                      {"when": "earliest", "clinic": "Dana Point"})
-    assert live.output == ("NO_CLINICIANS: no Physical Therapy therapist at Dana Point. " + offered)
+    assert live.output == ("NO_CLINICIANS: Dana Point has no services set up for booking. Physical "
+                           "Therapy is offered at Laguna Niguel. " + offered)
     from rpt_agent.services.sms_agent import sandbox_lead
     new = sandbox_lead(SandboxSetup(who="new", clinic="Dana Point", practice_slug=env.practice_slug))
     tools = SandboxTools(env.trace, lead=new, history=[], practice_id=env.practice_id,
                          now_local=None, settings=env.settings())
     sandbox = call_tool(tools, "find_times", {"when": "earliest", "service": "pelvic floor"})
-    assert sandbox.output == ("NO_CLINICIANS: no Pelvic Health therapist at Dana Point. " + offered)
+    assert sandbox.output == ("NO_CLINICIANS: Dana Point has no services set up for booking. Pelvic "
+                              "Health is offered at Laguna Niguel. " + offered)
 
 
 def test_a_lead_with_no_first_name_books_only_under_a_name_it_wrote(env):

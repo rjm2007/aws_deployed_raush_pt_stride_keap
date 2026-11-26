@@ -15,6 +15,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from . import appointment_views
+from .clinic_directory import Directory, load_directory, utc_offsets
 from .front_desk import CLINIC_TZ
 from .lead_review import SMS_FRONT_DESK_REASONS, TITLES
 from .review import BOOKABLE_REVIEW_SQL
@@ -69,11 +70,18 @@ class LiveContext:
     practice_id: int
     holidays: list
     booking_link: str | None
+    # Calling hours' zone (the lead's, else the practice's: lead_status._practice_clock), for the
+    # Context clock, callback times and the UTC offset. Visits use `visit_timezone`.
     timezone: str
     services: str = ""          # every service we book ("Pelvic Health, Physical Therapy")
     service_aliases: str = ""   # everyday words per service ("Physical Therapy = ortho, PT")
     # The longer history the birthday step reads (BIRTHDAY_HISTORY_LIMIT); None = `history`.
     birthday_history: list[Turn] | None = None
+    # Every clinic's facts, services and therapists from the database (clinic_directory).
+    directory: Directory | None = None
+    # The lead's clinic zone (booking_locations.timezone, else the default clinic's): visit days
+    # and times (cards, find_times). None = `timezone`.
+    visit_timezone: str | None = None
 
 
 # --- helpers ---------------------------------------------------------------------------------------
@@ -131,8 +139,10 @@ select l.id,l.practice_id,l.first_name,l.last_name,l.full_name,l.date_of_birth,l
          where r.lead_id=l.id and r.resolved_at is null) as review_reasons,
        not exists(select 1 from lead_reviews r where r.lead_id=l.id and r.resolved_at is null
          and not """ + BOOKABLE_REVIEW_SQL + """) as reviews_bookable,
-       bl.name as clinic,bl.timezone as clinic_tz,ps.holidays,ps.booking_link_url
+       bl.name as clinic,bl.timezone as clinic_tz,ps.holidays,ps.booking_link_url,
+       coalesce(l.timezone,p.timezone) as calling_tz
 from leads l
+join practices p on p.id=l.practice_id
 left join booking_locations bl on bl.practice_id=l.practice_id and bl.is_active
   and lower(bl.name)=lower(coalesce(l.location,''))
 left join practice_settings ps on ps.practice_id=l.practice_id
@@ -151,6 +161,11 @@ def load_live(conn, lead_id: str, *, now: datetime | None = None,
     if not row:
         raise LookupError("lead not found")
     case = call_case_variables(conn, lead_id)
+    directory = load_directory(conn, row["practice_id"])
+    zone = ZoneInfo(row["clinic_tz"] or _zone_of(directory, row["location"]))
+    # Calling hours stay in the lead's / practice's zone (the worker's clock), never the clinic's:
+    # with a New York clinic and a Pacific practice, "8:00 AM" must be the worker's 8:00 AM.
+    calling = ZoneInfo(row.get("calling_tz") or str(zone))
     names = (row["full_name"] or "").split()
     last_on_file = (row["last_name"] or "").strip()
     # The full name's first word is a first name only when it is not the last name on file (x-04,
@@ -181,18 +196,26 @@ def load_live(conn, lead_id: str, *, now: datetime | None = None,
         needs_review=bool(row["needs_review"]),
         review_reason=review,
         booked_visit=booked_visit(conn, row, now),
-        recent_calls=recent_calls(conn, lead_id),
+        recent_calls=recent_calls(conn, lead_id, tz=calling),
         front_desk_only=front_desk_only,
     )
     return LiveContext(
         lead=lead, history=text_history(conn, lead_id, up_to_inbound_id=up_to_inbound_id),
         practice_id=row["practice_id"],
         holidays=row["holidays"] or [], booking_link=row["booking_link_url"],
-        timezone=row["clinic_tz"] or str(CLINIC_TZ),
+        timezone=str(calling), visit_timezone=str(zone),
         services=case.get("case_types_offered", ""), service_aliases=case.get("service_aliases", ""),
         birthday_history=text_history(conn, lead_id, BIRTHDAY_HISTORY_LIMIT,
                                       up_to_inbound_id=up_to_inbound_id),
+        directory=directory,
     )
+
+
+def _zone_of(directory: Directory, location: str | None) -> str:
+    """The lead's clinic zone, else the default clinic's (database); the fallback only when the
+    practice has no clinic at all."""
+    clinic = directory.clinic_or_default(location)
+    return clinic.timezone if clinic else str(CLINIC_TZ)
 
 
 def booked_visit(conn, lead_row: dict, now: datetime) -> str:
@@ -213,7 +236,8 @@ def booked_visit(conn, lead_row: dict, now: datetime) -> str:
     return ""
 
 
-def recent_calls(conn, lead_id: str, limit: int = CALL_LIMIT) -> list[str]:
+def recent_calls(conn, lead_id: str, limit: int = CALL_LIMIT, *,
+                 tz: ZoneInfo = CLINIC_TZ) -> list[str]:
     rows = conn.execute(
         "select cl.dialed_at,cl.answer_state,cl.summary_text,oe.outcome from call_logs cl "
         "left join outreach_events oe on oe.id=cl.outreach_event_id where cl.lead_id=%s "
@@ -222,7 +246,7 @@ def recent_calls(conn, lead_id: str, limit: int = CALL_LIMIT) -> list[str]:
     ).fetchall()
     lines = []
     for row in rows:
-        line = f"{_clock(row['dialed_at'], CLINIC_TZ)}: {row['answer_state'] or 'unknown'}"
+        line = f"{_clock(row['dialed_at'], tz)}: {row['answer_state'] or 'unknown'}"
         if row["outcome"]:
             line += f", outcome {row['outcome']}"
         if row["summary_text"]:
@@ -259,19 +283,29 @@ def text_history(conn, lead_id: str, limit: int = HISTORY_LIMIT, *,
 def context_block(lead: LeadView, *, now: datetime, front_desk_open: bool,
                   booking_link: str | None, front_desk_phone: str, timezone: str | None = None,
                   services: str = "", service_aliases: str = "",
-                  birthday_confirmed: str | None = None) -> str:
+                  birthday_confirmed: str | None = None, clinics: str = "",
+                  visit_timezone: str | None = None) -> str:
     """The developer "Context" message (built by code, changes every reply).
 
     `birthday_confirmed`: sms_agent_birthday.context_line for this chat (None = not computed: "no").
     The date of birth on file is never shown (owner, 2026-11-03: Elliot never reads it to the
-    patient; check_birthday compares in code)."""
+    patient; check_birthday compares in code). `clinics`: clinic_directory.directory_text(), one
+    clinic per line (address, phone, front desk hours, services, therapists), from the database.
+    `timezone`: calling hours' zone (Now, callback times, UTC offset); `visit_timezone`: the lead's
+    clinic zone (Tomorrow, visit times), shown as its own line when it differs."""
     tz = ZoneInfo(timezone or str(CLINIC_TZ))
     local = now.astimezone(tz)
-    tomorrow = local.date() + timedelta(days=1)
+    visit = now.astimezone(ZoneInfo(visit_timezone)) if visit_timezone else local
+    tomorrow = visit.date() + timedelta(days=1)
     lines = [
         "Context (from our records; the patient does not see this):",
         f"- Now: {local:%A}, {local:%B} {local.day}, {local.year}, "
-        f"{local:%I:%M %p}".replace(", 0", ", ") + " clinic time (Pacific)",
+        f"{local:%I:%M %p}".replace(", 0", ", ") + f" clinic time ({local:%Z})",
+        # Absolute callback times need the clinic's offset, which daylight saving changes.
+        f"- Clinic UTC offset: {utc_offsets(str(tz), local.date())}",
+        *([f"- Visit times (find_times, the card) are the patient's clinic time: now "
+           f"{visit:%I:%M %p}".replace("now 0", "now ") + f" {visit:%Z} there, {visit:%A}"]
+          if visit.utcoffset() != local.utcoffset() else []),
         # Spelled out so "tmrw" is searched as tomorrow, not today (gpt-5.5 eval, book-12).
         (f"- Tomorrow: {tomorrow:%A}, {tomorrow:%B} {tomorrow.day}, {tomorrow.year} "
          f"({tomorrow.isoformat()})"),
@@ -299,6 +333,9 @@ def context_block(lead: LeadView, *, now: datetime, front_desk_open: bool,
     ]
     if service_aliases:
         lines.append(f"- Other words for services: {service_aliases}")
+    if clinics:
+        lines.append("- Our clinics (address, phone, front desk hours, services, therapists):")
+        lines += [f"  - {line}" for line in clinics.splitlines() if line.strip()]
     if not lead.is_new_person:
         status = STATUS_WORDS.get(lead.status, lead.status)
         if lead.front_desk_only and lead.status == "needs_attention":

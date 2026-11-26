@@ -23,8 +23,11 @@ def _tool(name: str) -> dict:
 
 def test_confirmation_is_word_for_word_and_still_parsed():
     assert CONFIRMATION in FLAT
-    example = "So that's Thursday the eighteenth at eleven in the morning with Thao at our Laguna Niguel office. Shall I book it?"
-    assert example in FLAT
+    # The prompt's example names no real therapist or clinic (2026-11-26: they come from the
+    # clinic_directory call variables); what Elliot says with real names must still be parsed.
+    assert ("So that's Thursday the eighteenth at eleven in the morning with [therapist A] at our "
+            "[clinic on file] office. Shall I book it?") in FLAT
+    example = "So that's Thursday the eighteenth at eleven in the morning with Priya at our Laguna Niguel office. Shall I book it?"
     found = find_confirmation([("bot", example)])
     assert found and found[2] and "thursday the eighteenth" in found[1]
 

@@ -496,7 +496,7 @@ def test_an_unsent_booked_text_opens_a_card_even_with_texts_off(db):
     lead = db.lead(phone)
     booked = real_texts.fill(real_texts.DRAFTS["booked"], {
         "first_name": "Test", "day": "Tuesday, November 3", "time": "9:00 AM", "therapist": "Alan",
-        "clinic": "Laguna Niguel", "address": real_texts.address_for("Laguna Niguel")})
+        "clinic": "Laguna Niguel", "address": "30100 Town Center Drive, Suite YZ, Laguna Niguel, CA 92677"})
 
     def booked_then_calls_only(lead_id):
         db.db.execute("update leads set status='booked',cadence_state='completed',"
@@ -527,7 +527,7 @@ def test_a_booked_text_goes_out_after_staff_step_in(db):
     lead = db.lead(phone)
     booked = real_texts.fill(real_texts.DRAFTS["booked"], {
         "first_name": "Test", "day": "Tuesday, November 3", "time": "9:00 AM", "therapist": "Alan",
-        "clinic": "Laguna Niguel", "address": real_texts.address_for("Laguna Niguel")})
+        "clinic": "Laguna Niguel", "address": "30100 Town Center Drive, Suite YZ, Laguna Niguel, CA 92677"})
 
     def booked_while_staff_texted(lead_id):
         # book_visit booked (lead Booked); staff sent a manual text before the model finished.

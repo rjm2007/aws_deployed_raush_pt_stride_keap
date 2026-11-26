@@ -799,44 +799,35 @@ def test_sandbox_booked_text_greets_only_a_name_the_patient_gave(monkeypatch):
     assert result.code == "BOOKED" and result.fixed_texts[0].startswith("You're all set! ")
 
 
-@pytest.mark.parametrize("clinics,expected", [
-    (["Dana Point", "Laguna Niguel", "Mission Viejo"],
-     ("NO_CLINICIANS: no Physical Therapy - Pelvic therapist at Dana Point. Offered at: Laguna "
-      "Niguel, Mission Viejo. Ask if one of those works.")),
-    (["Dana Point"], ("NO_CLINICIANS: no Physical Therapy - Pelvic therapist at Dana Point, and no "
-                      "other clinic offers it. Offer to text the booking link or hand off to the "
-                      "front desk.")),
+@pytest.mark.parametrize("clinic_services,service_clinics,expected", [
+    (["Physical Therapy - Pelvic"], ["Dana Point", "Mission Viejo"],
+     ("NO_CLINICIANS: Laguna Niguel only offers Physical Therapy - Pelvic. Physical Therapy is offered "
+      "at Dana Point and Mission Viejo. Offered at: Dana Point, Mission Viejo. Ask if one of those "
+      "works.")),
+    ([], ["Laguna Niguel"],
+     ("NO_CLINICIANS: Laguna Niguel has no services set up for booking. No clinic offers Physical "
+      "Therapy right now. Offer to text the booking link or connect them with the front desk.")),
 ])
-def test_offered_elsewhere_names_the_clinics_that_offer_the_service(clinics, expected):
-    from rpt_agent.services.sms_agent_tools import offered_elsewhere
+def test_not_offered_message_names_what_the_clinic_offers_and_where(clinic_services, service_clinics,
+                                                                     expected):
+    # Owner, 2026-11-26 (Laguna Niguel = pelvic only): the booking engine's reply carries the
+    # database's sentence for both agents; "Offered at" stays for the SMS prompt.
+    message = slot_booking_module().not_offered_message(
+        "Laguna Niguel", "Physical Therapy", clinic_services, service_clinics)
+    assert message == expected
 
-    message = ("NO_CLINICIANS: no therapist is set up for Physical Therapy - Pelvic at Dana Point. "
-               "Offer to text the booking link or transfer to the team.")
-    assert offered_elsewhere(message, clinics) == expected
-    assert offered_elsewhere("NO_CLINICIANS: something else", clinics) == \
-        "NO_CLINICIANS: something else"
 
-
-def test_find_times_no_clinicians_lists_the_other_clinics_live_and_sandbox(monkeypatch):
-    # np-03: pelvic at Dana Point had no therapist; the reply now says where it is offered.
+def test_find_times_passes_the_not_offered_reply_on_live_and_sandbox(monkeypatch):
+    # np-03: pelvic at Dana Point had no therapist; the reply says where it is offered. Since
+    # 2026-11-26 the booking engine writes it; the tool adds no query of its own.
     from contextlib import contextmanager
 
-    message = ("NO_CLINICIANS: no therapist is set up for Physical Therapy - Pelvic at Dana Point. "
-               "Offer to text the booking link or transfer to the team.")
-    queries: list = []
-
-    class Conn:
-        def execute(self, sql, params=None):
-            queries.append(params)
-
-            class Rows:
-                def fetchall(self):
-                    return [{"name": "Laguna Niguel"}, {"name": "Mission Viejo"}]
-            return Rows()
+    message = ("NO_CLINICIANS: Dana Point only offers Physical Therapy. Physical Therapy - Pelvic is "
+               "offered at Laguna Niguel. Offered at: Laguna Niguel. Ask if one of those works.")
 
     @contextmanager
     def conn():
-        yield Conn()
+        yield None
 
     def no_therapist(*args, **kwargs):
         raise ValueError(message)
@@ -853,10 +844,7 @@ def test_find_times_no_clinicians_lists_the_other_clinics_live_and_sandbox(monke
         monkeypatch.setattr(tools, "_conn", conn)
         result = call_tool(tools, "find_times", {"when": "earliest", "clinic": "Dana Point"})
         assert result.code == "NO_CLINICIANS" and result.kind == "find_times"
-        assert result.output == ("NO_CLINICIANS: no Physical Therapy - Pelvic therapist at Dana "
-                                 "Point. Offered at: Laguna Niguel, Mission Viejo. Ask if one of "
-                                 "those works.")
-    assert queries == [{"practice": 7, "service": "Physical Therapy - Pelvic"}] * 2
+        assert result.output == message
     # Other ValueErrors are untouched.
     monkeypatch.setattr(sandbox_tools, "_context",
                         lambda *a, **k: (_ for _ in ()).throw(ValueError("UNKNOWN_LOCATION: x")))

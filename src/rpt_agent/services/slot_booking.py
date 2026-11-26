@@ -46,6 +46,7 @@ from .availability_sync import (
     sync_target,
     sync_targets,
 )
+from .clinic_directory import not_offered_sentence
 from .lead_review import demo_code_for_reason
 from .lead_status import mark_booked
 from .review import flag_lead_for_review
@@ -106,7 +107,8 @@ with lead as (
          stride_case_id,is_test
   from leads where id=%(lead_id)s
 ), loc as (
-  select bl.id,bl.name,bl.stride_location_id,bl.timezone from booking_locations bl, lead
+  select bl.id,bl.name,bl.stride_location_id,bl.timezone,bl.city,bl.state,bl.zip
+  from booking_locations bl, lead
   where bl.practice_id=lead.practice_id and bl.is_active
     and lower(bl.name)=lower(coalesce(nullif(%(location)s,''),lead.location,''))
 ), wanted as (
@@ -152,6 +154,13 @@ select row_to_json(lead) as lead,
        (select string_agg(ct.name||' = '||array_to_string(ct.aliases, ', '), '; ' order by ct.name)
           from case_types ct where ct.practice_id=lead.practice_id and ct.is_active
            and cardinality(ct.aliases)>0) as service_aliases,
+       -- What this clinic offers and where this service is offered (v_location_services, migration
+       -- 059): a pair that is not offered gets one plain sentence, no second round trip.
+       (select coalesce(json_agg(vs.case_type_name order by vs.case_type_name),'[]'::json)
+          from v_location_services vs where vs.booking_location_id=(select id from loc))
+         as location_services,
+       (select coalesce(json_agg(vs.location_name order by vs.location_name),'[]'::json)
+          from v_location_services vs where vs.case_type_id=(select id from kind)) as service_locations,
        coalesce((select stride_booking_enabled from practice_settings ps
                   where ps.practice_id=lead.practice_id), false) as booking_enabled
 from lead
@@ -230,10 +239,9 @@ def _context_from_row(row, location_name: str | None, wanted_case: str,
     if not case_type:
         raise BookingToolError("No case type is configured for booking.")
     if not row["clinicians"]:
-        raise ValueError(
-            f"NO_CLINICIANS: no therapist is set up for {case_type['name']} at {location['name']}. "
-            "Offer to text the booking link or transfer to the team."
-        )
+        raise ValueError(not_offered_message(
+            location["name"], case_type["name"], row.get("location_services") or [],
+            row.get("service_locations") or []))
     # One entry per cache chunk (availability_sync.cache_chunks): {0: {...}, 1: {...}}.
     sync_state = {
         int(chunk): {
@@ -249,6 +257,21 @@ def _context_from_row(row, location_name: str | None, wanted_case: str,
         now_local=booking_now(settings, location["timezone"]), settings=settings,
         sync_state=sync_state, booking_enabled=row["booking_enabled"],
     )
+
+
+def not_offered_message(clinic: str, service: str, clinic_services: list[str],
+                        service_clinics: list[str]) -> str:
+    """NO_CLINICIANS for a clinic + service that clinic does not offer (owner, 2026-11-26), with the
+    directory's plain sentence the agent can repeat ("Laguna Niguel only offers Physical Therapy -
+    Pelvic. Physical Therapy is offered at Dana Point and Mission Viejo.") and, when another clinic
+    offers it, an "Offered at:" list the SMS prompt branches on."""
+    others = [name for name in service_clinics if name.strip().lower() != clinic.strip().lower()]
+    sentence = not_offered_sentence(clinic, clinic_services, service, others)
+    if others:
+        return (f"NO_CLINICIANS: {sentence} Offered at: {', '.join(others)}. "
+                "Ask if one of those works.")
+    return (f"NO_CLINICIANS: {sentence} Offer to text the booking link or connect them with the "
+            "front desk.")
 
 
 def call_case_variables(conn, lead_id: str) -> dict[str, str]:
@@ -1444,11 +1467,13 @@ def book_slot(
                         "preferred_contact_method": "P",
                         "appointment_reminder_text": True,
                     },
+                    # Stride needs an address and we have none for the patient: the visit's
+                    # clinic town (booking_locations, migration 059), else the .env defaults.
                     "primary_address": {
                         "address_1": settings.booking_default_address_1,
-                        "city": settings.booking_default_city,
-                        "state": settings.booking_default_state,
-                        "zip_code": settings.booking_default_zip,
+                        "city": context.location.get("city") or settings.booking_default_city,
+                        "state": context.location.get("state") or settings.booking_default_state,
+                        "zip_code": context.location.get("zip") or settings.booking_default_zip,
                         "address_type": "H",
                     },
                 })

@@ -19,6 +19,7 @@ from datetime import time as clock_time
 from typing import Any
 
 from ..config import Settings, get_settings
+from .clinic_directory import clinic_address, front_desk_phone
 
 PREFIX = "sms_agent."
 KEYS = ("intro", "new_person_intro", "booked", "front_desk", "english_only", "text_only",
@@ -110,19 +111,13 @@ def emergency_text(kind: str | None) -> str:
 def is_emergency_text(text: str | None) -> bool:
     return (text or "").strip() in (EMERGENCY_TEXT, SELF_HARM_TEXT, _OLD_EMERGENCY_TEXT)
 
-# The three approved office addresses (voice prompt, "Clinic facts"), written for text.
-CLINIC_ADDRESSES = {
-    "dana point": "24582 Del Prado Avenue, Suite C, Dana Point",
-    "laguna niguel": "30100 Town Center Drive, Suite YZ, Laguna Niguel",
-    "mission viejo": "24000 Alicia Parkway, Suite 27, Mission Viejo",
-}
 
 _PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
 
 
-def address_for(clinic: str | None) -> str:
-    words = " ".join(re.sub(r"[^a-z]", " ", str(clinic or "").lower()).split())
-    return next((value for key, value in CLINIC_ADDRESSES.items() if key in words), "")
+def address_for(conn, clinic: str | None, practice_id: int | None = None) -> str:
+    """The clinic's address from the database (booking_locations, migration 059); "" if unknown."""
+    return clinic_address(conn, clinic, practice_id)
 
 
 def fill(body: str, values: dict[str, Any]) -> str:
@@ -162,18 +157,26 @@ def booking_link(conn, practice_id: int | None = None) -> str | None:
 
 
 def render(conn_or_none, key: str, *, practice_id: int | None = None,
-           settings: Settings | None = None, **values: Any) -> str:
+           settings: Settings | None = None, lead_clinic: str | None = None, **values: Any) -> str:
     """One editable text, ready to send. The booking link and front desk phone are filled in
-    unless given; a value that is None leaves its placeholder as is."""
+    unless given; a value that is None leaves its placeholder as is. The phone is the clinic's
+    own (booking_locations.phone: the text's `clinic`, else `lead_clinic`, else the default
+    clinic); CLINIC_FRONT_DESK_PHONE only when the database has none."""
     settings = settings or get_settings()
-    defaults: dict[str, Any] = {"front_desk_phone": settings.clinic_front_desk_phone}
+    defaults: dict[str, Any] = {}
+    if "front_desk_phone" not in values:
+        defaults["front_desk_phone"] = (
+            front_desk_phone(conn_or_none, values.get("clinic") or lead_clinic, practice_id)
+            or settings.clinic_front_desk_phone)
     if "booking_link" not in values:
         defaults["booking_link"] = booking_link(conn_or_none, practice_id)
     if "address" not in values and values.get("clinic"):
-        defaults["address"] = address_for(values["clinic"]) or None
+        defaults["address"] = address_for(conn_or_none, values["clinic"], practice_id) or None
     body = template_body(conn_or_none, key, practice_id)
     text = fill(body, {**defaults, **values})
     # An empty first name ("Hi , this is ...") reads badly: drop the gap.
+    # A clinic with no address on file must not leave "office ()" in the booked text.
+    text = text.replace(" ()", "")
     return text.replace("Hi , ", "Hi, ").replace(" , ", ", ").replace("set, !", "set!")
 
 

@@ -3063,3 +3063,52 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
   version on the demo DB through the Cadence Studio API; leads already running keep their version).
 - Test: `test_slot_booking_integration.py::test_sms_search_offers_the_same_day_at_other_times_first`.
 
+### 2026-11-26 — Clinic directory in the database: who offers what where (owner; demo, built, not deployed)
+
+- Owner: every moving part (clinics, which services a clinic offers, which therapist does what where,
+  Stride ids, visit lengths, addresses, phones, front desk hours, default clinic) lives in the database,
+  never in code or prompts. Laguna Niguel now offers only Physical Therapy - Pelvic; Dana Point and Mission
+  Viejo only Physical Therapy (data set on the demo DB by the architect).
+- Migration `059_clinic_directory.sql`: `booking_locations` gets `address_1, city, state, zip, phone,
+  front_desk_hours` (business_hours shape), `front_desk_last_call_minutes` (10), `is_default` (one per
+  practice, partial unique index), `sort_order`; backfilled by name from the old code values, only empty
+  fields (re-run keeps staff edits). View `v_location_services`: a clinic offers a service iff it has an
+  active assignment with an active therapist (single rule, no offering table).
+- `services/clinic_directory.py`: `load_directory` (one query: clinics, services, therapists), `offered`,
+  `not_offered` / `describe_not_offered` (the sentence), `directory_text`, `call_variables`,
+  `clinics_payload`, `clinic_address`, `utc_offsets`.
+- Refused with code `case_not_offered_at_location`: Sheet Start / Restart (Sheet `Error: <sentence>`),
+  dashboard lead create (422 `{code, message}`; `location` is any active clinic, no Literal), demo form
+  (new optional `location`, default = `is_default` clinic). Booking engine (voice tools and SMS tools):
+  `NO_CLINICIANS: <sentence> Offered at: ...` from the same query (`slot_booking.not_offered_message`).
+- New endpoints: `GET /api/v1/dashboard/clinics`, `GET /api/v1/demo-form/options`.
+- Vapi call variables (worker, one directory read per practice per tick): `clinic_directory`,
+  `clinic_services`, `clinic_therapists`. `front_desk_open` now reads the clinic's own hours, margin and
+  time zone (unknown clinic = default clinic; no hours = "no").
+- SMS agent: Context lists Our clinics (one line each) and Clinic UTC offset (callbacks); the tool schema
+  has no clinic / service enums in the file, `sms_agent.with_choices` fills them from the database; prompt
+  clinic facts removed; booked-text address from the database; Context and history in the clinic's zone.
+- Removed from code: `front_desk.FRONT_DESK_HOURS`, `sms_agent_texts.CLINIC_ADDRESSES`, the SMS
+  `OFFERED_AT_SQL` / `offered_elsewhere`, dashboard `Literal` clinics, `BOOKING_DEFAULT_CITY/STATE/ZIP`
+  defaults (now last resort only; Stride patient address = the visit clinic's city / state / zip).
+- Not changed: practice calling hours and holidays (practice_settings), `CLAIM_SQL`.
+- Sheet: `services/sheet_lists.py` writes per-row Case drop-downs (hidden "Lists" tab from
+  `v_location_services`), run by the sheet-worker hourly and `rpt sheet-lists [--dry-run] [--force]`.
+- Front desk phone in texts (SMS agent Context and fixed texts, booking-link and confirmation texts in
+  `delivery.py`): the lead's / visit's clinic `booking_locations.phone`, else the default clinic's;
+  `CLINIC_FRONT_DESK_PHONE` is now empty by default (last resort). Confirmation text times use the visit
+  clinic's zone. Demo form: a missing case or clinic is filled with an offered pair (default clinic's
+  service), never a refused one. SMS card dates read "today" in the clinic's zone.
+- Tests: `test_clinic_directory.py`, `test_clinic_directory_integration.py` (local Postgres), updated
+  front desk / dashboard / SMS tests (`tests/clinic_fixture.py`).
+- Breaker fix round (same day): one unreadable front desk hours value (`"7:00"`, `"24:00"`, no close) no
+  longer stops every call and text (the day reads closed and is logged; migration
+  `060_front_desk_hours_check.sql` refuses such values from now on). The board's move to New and a
+  review's "Use new location / case" (and restart) are refused with the same sentence when the pair is not
+  offered (422; the dashboard shows the sentence; a `{code, message}` refusal shows its message too). The
+  Sheet poll reads the directory once per batch. Sheet "Lists" tab: service aliases below the pairs for
+  the red tint only (an "Ortho" row is no longer marked), names always written as text, and a write only
+  when something changed or once a day (fingerprint in Lists!D3). SMS agent: the Context clock, callback
+  hours and UTC offset stay in the calling zone (lead / practice, like the worker); visits use the
+  clinic's zone, shown as an extra line when it differs. Staff assistant: visit times in the visit's
+  clinic zone with its abbreviation. Tests: `test_clinic_directory_fixes.py` + new integration cases.

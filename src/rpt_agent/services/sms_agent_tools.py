@@ -320,36 +320,6 @@ def greeting_name(lead: LeadView, history: list[Turn], first_name: str) -> str:
     return first_name if said_in_chat(history, first_name) else ""
 
 
-# The booking engine's reply when no therapist sees that service at that clinic (np-03, round 2:
-# a new person asked for pelvic at Dana Point and got only the front desk).
-_NO_CLINICIANS = re.compile(r"^NO_CLINICIANS: no therapist is set up for (?P<service>.+?) at "
-                            r"(?P<clinic>.+?)\. ")
-OFFERED_AT_SQL = """
-select bl.name from booking_locations bl
-where bl.is_active and (%(practice)s::bigint is null or bl.practice_id=%(practice)s)
-  and exists(select 1 from clinician_assignments ca
-             join clinicians c on c.id=ca.clinician_id and c.is_active
-             join case_types ct on ct.id=ca.case_type_id and ct.is_active
-            where ca.is_active and ca.booking_location_id=bl.id
-              and ct.practice_id=bl.practice_id and lower(ct.name)=lower(%(service)s))
-order by bl.name
-"""
-
-
-def offered_elsewhere(message: str, clinics: list[str]) -> str:
-    """NO_CLINICIANS that names the clinics that do offer the service."""
-    match = _NO_CLINICIANS.match(message)
-    if not match:
-        return message
-    service, clinic = match["service"], match["clinic"]
-    others = [name for name in clinics if name.strip().lower() != clinic.strip().lower()]
-    if not others:
-        return (f"NO_CLINICIANS: no {service} therapist at {clinic}, and no other clinic offers it. "
-                "Offer to text the booking link or hand off to the front desk.")
-    return (f"NO_CLINICIANS: no {service} therapist at {clinic}. Offered at: {', '.join(others)}. "
-            "Ask if one of those works.")
-
-
 @dataclass
 class ToolResult:
     output: str                       # what the model reads (starts with a code word)
@@ -573,8 +543,11 @@ class _BaseTools:
 
     def __init__(self, trace: WorkflowTrace, *, lead: LeadView, history: list[Turn],
                  settings: Settings | None = None, practice_id: int | None = None,
-                 today: date | None = None, birthday_history: list[Turn] | None = None):
+                 today: date | None = None, birthday_history: list[Turn] | None = None,
+                 front_desk_phone: str = ""):
         self.trace = trace
+        # The lead's clinic's phone (clinic_directory, database); "" = CLINIC_FRONT_DESK_PHONE.
+        self.front_desk_phone = front_desk_phone
         # The birthday step reads further back than the model (a date of birth given more than 20
         # texts ago is still never asked again); None = `history`.
         self.birthday_history = history if birthday_history is None else birthday_history
@@ -625,8 +598,9 @@ class _BaseTools:
         except ValueError as exc:
             if not str(exc).startswith("NO_CLINICIANS"):
                 raise
-            return ToolResult(self._no_clinicians(str(exc)), "find_times",
-                              "No therapist for that service at that clinic")
+            # The booking engine's reply already names what this clinic offers and where the
+            # service is offered (clinic_directory, "Offered at: ..."): passed on as is.
+            return ToolResult(str(exc), "find_times", "That clinic does not offer this service")
 
     def search_todays(self) -> set[date]:
         """The days a find_times specific_date means "today": the clinic's real date (the Context's
@@ -638,19 +612,6 @@ class _BaseTools:
 
     def _find_times(self, **search: Any) -> ToolResult:
         raise NotImplementedError
-
-    def _no_clinicians(self, message: str) -> str:
-        match = _NO_CLINICIANS.match(message)
-        if not match:
-            return message
-        try:
-            with self._conn() as conn:
-                rows = conn.execute(OFFERED_AT_SQL, {"practice": self.practice_id,
-                                                     "service": match["service"]}).fetchall()
-        except Exception as exc:  # noqa: BLE001 - the plain reply still tells the model what failed
-            self.trace.log("sms_agent_offered_at_failed", error_category=type(exc).__name__)
-            return message
-        return offered_elsewhere(message, [row["name"] for row in rows])
 
     def _service_context(self, conn, clinic: str | None,
                          service: str | None) -> slot_booking.BookingContext:
@@ -687,7 +648,7 @@ class _BaseTools:
     def _already_handed_off(self, reason: str) -> ToolResult:
         self._note_hand_off(reason)
         self.done_here.add(f"hand_off:{reason}")
-        phone = self.settings.clinic_front_desk_phone
+        phone = self._front_desk_phone()
         output = ALREADY_HANDED_OFF + (ALREADY_HANDED_OFF_PHONE.format(phone=phone) if phone else "")
         return ToolResult(output, "hand_off",
                           f"Front desk already has this ({reason}): nothing sent again",
@@ -707,8 +668,13 @@ class _BaseTools:
                           action_code="ALREADY_REPORTED")
 
     def _render(self, conn, key: str, **values: Any) -> str:
+        if self.front_desk_phone:
+            values.setdefault("front_desk_phone", self.front_desk_phone)
         return texts.render(conn, key, practice_id=self.practice_id, settings=self.settings,
-                            **values)
+                            lead_clinic=self.lead.clinic, **values)
+
+    def _front_desk_phone(self) -> str:
+        return self.front_desk_phone or self.settings.clinic_front_desk_phone
 
     def _paused_here(self) -> bool:
         return self.paused_by_hand_off
@@ -899,7 +865,7 @@ class _BaseTools:
         return self._render(
             conn, "booked", first_name=greeting_name(self.lead, self.history, first_name),
             day=texts.long_day(card["date"]), time=card["time"], therapist=card["therapist"],
-            clinic=card["clinic"], address=texts.address_for(card["clinic"]))
+            clinic=card["clinic"], address=texts.address_for(conn, card["clinic"], self.practice_id))
 
     def send_intro(self) -> ToolResult:
         key = "new_person_intro" if self.lead.is_new_person else "intro"
@@ -937,9 +903,10 @@ class LiveTools(_BaseTools):
     def __init__(self, trace: WorkflowTrace, *, lead_id: str, job_id: int, lead: LeadView,
                  history: list[Turn], settings: Settings | None = None,
                  practice_id: int | None = None, providers=None, today: date | None = None,
-                 birthday_history: list[Turn] | None = None):
+                 birthday_history: list[Turn] | None = None, front_desk_phone: str = ""):
         super().__init__(trace, lead=lead, history=history, settings=settings,
-                         practice_id=practice_id, today=today, birthday_history=birthday_history)
+                         practice_id=practice_id, today=today, birthday_history=birthday_history,
+                         front_desk_phone=front_desk_phone)
         self.lead_id = lead_id
         self.job_id = job_id
         self.providers = providers  # tests pass a fake Stride; None = the real client
@@ -1229,9 +1196,9 @@ class SandboxTools(_BaseTools):
     def __init__(self, trace: WorkflowTrace, *, lead: LeadView, history: list[Turn],
                  practice_id: int, now_local: datetime | None, settings: Settings | None = None,
                  earlier: set[str] | None = None, earlier_failures: dict[str, int] | None = None,
-                 today: date | None = None):
+                 today: date | None = None, front_desk_phone: str = ""):
         super().__init__(trace, lead=lead, history=history, settings=settings,
-                         practice_id=practice_id, today=today)
+                         practice_id=practice_id, today=today, front_desk_phone=front_desk_phone)
         self.now_local = now_local
         # What Elliot did earlier in this chat (sms_agent.EarlierInChat.done): "case_change",
         # "emergency" (within the hour), "hand_off:<reason>" when the tab sent the hand-off's reason

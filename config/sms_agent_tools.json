@@ -74,25 +74,14 @@
             "string",
             "null"
           ],
-          "enum": [
-            "Laguna Niguel",
-            "Dana Point",
-            "Mission Viejo",
-            null
-          ],
-          "description": "Only if they want a different clinic than the one in Context, or for a new person: the clinic they chose. Otherwise null (the clinic in Context)."
+          "description": "Only if they want a different clinic than the one in Context, or for a new person: the clinic they chose. Otherwise null (the clinic in Context). Use a clinic name exactly as Our clinics in Context writes it."
         },
         "service": {
           "type": [
             "string",
             "null"
           ],
-          "enum": [
-            "Physical Therapy",
-            "Physical Therapy - Pelvic",
-            null
-          ],
-          "description": "Only for someone new (Person texting: someone new) who chose a service: that service as named in Services we book ('pelvic floor' = Physical Therapy - Pelvic). Always null for a patient with a referral: their Service in Context is used, and a different one is a case change."
+          "description": "Only for someone new (Person texting: someone new) who chose a service: that service as named in Services we book (Other words for services in Context map everyday words to a service). Always null for a patient with a referral: their Service in Context is used, and a different one is a case change."
         }
       },
       "required": [
@@ -120,13 +109,7 @@
             "string",
             "null"
           ],
-          "enum": [
-            "Laguna Niguel",
-            "Dana Point",
-            "Mission Viejo",
-            null
-          ],
-          "description": "Only if it is not the clinic in Context. Otherwise null."
+          "description": "Only if it is not the clinic in Context. Otherwise null. Use a clinic name exactly as Our clinics in Context writes it."
         }
       },
       "required": [
@@ -183,23 +166,12 @@
             "string",
             "null"
           ],
-          "enum": [
-            "Laguna Niguel",
-            "Dana Point",
-            "Mission Viejo",
-            null
-          ],
-          "description": "The clinic the times were searched at, if not the clinic in Context. Otherwise null."
+          "description": "The clinic the times were searched at, if not the clinic in Context. Otherwise null. Use a clinic name exactly as Our clinics in Context writes it."
         },
         "service": {
           "type": [
             "string",
             "null"
-          ],
-          "enum": [
-            "Physical Therapy",
-            "Physical Therapy - Pelvic",
-            null
           ],
           "description": "Only for someone new: the same service you searched with. Always null for a patient with a referral."
         },
@@ -265,23 +237,12 @@
             "string",
             "null"
           ],
-          "enum": [
-            "Laguna Niguel",
-            "Dana Point",
-            "Mission Viejo",
-            null
-          ],
-          "description": "As on the card, if not the clinic in Context. Otherwise null."
+          "description": "As on the card, if not the clinic in Context. Otherwise null. Use a clinic name exactly as Our clinics in Context writes it."
         },
         "service": {
           "type": [
             "string",
             "null"
-          ],
-          "enum": [
-            "Physical Therapy",
-            "Physical Therapy - Pelvic",
-            null
           ],
           "description": "Only for someone new: the same service as on the card. Always null for a patient with a referral."
         }

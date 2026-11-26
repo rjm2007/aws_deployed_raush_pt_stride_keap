@@ -12,6 +12,7 @@ import re
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+import clinic_fixture
 import pytest
 
 from rpt_agent.services import sms_agent
@@ -69,11 +70,33 @@ def test_tool_parameters_reach_the_code_or_are_dropped_safely(name):
 @pytest.mark.parametrize("name", ["find_times", "confirm_visit", "book_visit"])
 def test_service_parameter_is_nullable_and_only_for_someone_new(name):
     # np-03 (2026-11-02): a new person asked for pelvic and was booked for Physical Therapy.
-    prop = BY_NAME[name]["parameters"]["properties"]["service"]
+    # The choices come from the database (2026-11-26), never from the file.
+    assert "enum" not in BY_NAME[name]["parameters"]["properties"]["service"]
+    tools = {t["name"]: t for t in sms_agent.with_choices(TOOLS, clinic_fixture.directory())}
+    prop = tools[name]["parameters"]["properties"]["service"]
     assert prop["type"] == ["string", "null"]
     assert prop["enum"] == SERVICES
     assert "someone new" in prop["description"]
     assert "null for a patient with a referral" in prop["description"]
+
+
+def test_clinic_choices_come_from_the_database_not_the_file():
+    # Owner, 2026-11-26: no clinic name in code or config; strict mode still keeps the model to
+    # real clinics.
+    raw = sms_agent.TOOLS_FILE.read_text(encoding="utf-8")
+    for name in ("Laguna Niguel", "Dana Point", "Mission Viejo", "Pelvic"):
+        assert name not in raw
+    tools = sms_agent.with_choices(TOOLS, clinic_fixture.directory())
+    clinics = [t["parameters"]["properties"]["clinic"]["enum"] for t in tools
+               if "clinic" in t["parameters"]["properties"]]
+    assert clinics and all(c == ["Laguna Niguel", "Dana Point", "Mission Viejo", None] for c in clinics)
+    assert sms_agent.with_choices(TOOLS, None) == TOOLS
+
+
+def test_the_prompt_has_no_clinic_facts_of_its_own():
+    # Addresses, hours and UTC offsets live in the database and reach the model through Context.
+    for fact in ("Del Prado", "Alicia Parkway", "Town Center", "7:00 AM to 7:00 PM", "clinic offset: -08:00"):
+        assert fact not in PROMPT
 
 
 def test_list_therapists_has_no_service_parameter():
@@ -101,7 +124,10 @@ def _context_labels(new: bool) -> set[str]:
     block = context_block(
         lead, now=datetime(2026, 11, 2, 15, 0, tzinfo=ZoneInfo("America/Los_Angeles")),
         front_desk_open=True, booking_link="https://book.example", front_desk_phone="(949) 555-0100",
-        services="Physical Therapy", service_aliases="Physical Therapy = PT")
+        services="Physical Therapy", service_aliases="Physical Therapy = PT",
+        clinics=clinic_fixture.directory().directory_text(),
+        # A clinic in another zone than the calling hours, so the conditional Visit times line shows.
+        visit_timezone="America/New_York")
     return {line[2:].split(":")[0].split(" (")[0] for line in block.splitlines()
             if line.startswith("- ")}
 

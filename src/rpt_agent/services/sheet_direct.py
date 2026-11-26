@@ -37,6 +37,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -47,6 +48,7 @@ from pydantic import ValidationError
 
 from ..db import transaction
 from ..observability import WorkflowTrace
+from .clinic_directory import CASE_NOT_OFFERED
 from .google_sheet import COLUMNS, SheetBackend, SheetGrid, SheetRow, as_text
 from .lead_actions import (
     ActionExecution,
@@ -528,6 +530,10 @@ def _refusal_text(body: dict[str, Any]) -> str | None:
     from .lead_actions import RESTART_COOLDOWN_MINUTES
 
     code = body.get("code")
+    if code == CASE_NOT_OFFERED:
+        # The database's own sentence, whole (owner, 2026-11-26): "Error: Laguna Niguel only offers
+        # Physical Therapy - Pelvic. Physical Therapy is offered at Dana Point and Mission Viejo."
+        return "Error: " + str(body.get("detail") or "this clinic does not offer this case")
     if code == "outreach_unresolved":
         return OUTREACH_BUSY
     if code == "restart_needs_review":
@@ -702,6 +708,15 @@ def _start_row_already_done(row: SheetRow, request) -> Outcome | None:
 
 def run_claims(grid: SheetGrid, claims, deferred: set[int], result: PollResult,
                trace: WorkflowTrace) -> None:
+    token = _directories.set({})  # one clinic directory read for this whole batch (_execute)
+    try:
+        _run_claims(grid, claims, deferred, result, trace)
+    finally:
+        _directories.reset(token)
+
+
+def _run_claims(grid: SheetGrid, claims, deferred: set[int], result: PollResult,
+                trace: WorkflowTrace) -> None:
     for row, request, request_id in claims:
         if row.number in deferred:
             continue  # the row moved before the claim landed; next poll sees it fresh
@@ -717,6 +732,15 @@ def run_claims(grid: SheetGrid, claims, deferred: set[int], result: PollResult,
 def recover_stuck(grid: SheetGrid, result: PollResult, stuck_seconds: int,
                   trace: WorkflowTrace) -> None:
     """Re-run commands left in progress, with the same Action Request ID (n8n recovery flow)."""
+    token = _directories.set({})  # one clinic directory read for this whole batch (_execute)
+    try:
+        _recover_stuck(grid, result, stuck_seconds, trace)
+    finally:
+        _directories.reset(token)
+
+
+def _recover_stuck(grid: SheetGrid, result: PollResult, stuck_seconds: int,
+                   trace: WorkflowTrace) -> None:
     now = _now()
     for row in grid.rows:
         if row.number in result.handled:
@@ -765,6 +789,12 @@ def _stored_outcome(request_id: str) -> Outcome | None:
     return label_result(replayed) if replayed else None
 
 
+# The clinic directory cache of the batch being run (run_claims / recover_stuck): the Start /
+# Restart not-offered check reads the directory once per poll, not once per row (a pasted block of
+# rows cost ~170 ms each; breaker, 2026-11-26). None outside a batch = read when needed.
+_directories: ContextVar[dict | None] = ContextVar("sheet_direct_directories", default=None)
+
+
 def _execute(request, request_id: str, trace: WorkflowTrace) -> Outcome:
     try:
         executed = execute_lead_action(
@@ -773,6 +803,7 @@ def _execute(request, request_id: str, trace: WorkflowTrace) -> Outcome:
             lead_id=request.lead_id,
             lead=request.lead.model_dump(mode="python"),
             sheet_rules=True,
+            directories=_directories.get(),
         )
     except Exception as exc:  # noqa: BLE001 - database trouble: retried like an n8n timeout
         trace.log("sheet_command_failed", error_category=type(exc).__name__)

@@ -514,7 +514,7 @@ def _booked_text(first_name="Sam"):
     text = real_texts.fill(real_texts.DRAFTS["booked"], {
         "first_name": first_name, "day": "Tuesday, November 3", "time": "9:00 AM",
         "therapist": "Alan", "clinic": "Laguna Niguel",
-        "address": real_texts.address_for("Laguna Niguel")})
+        "address": "30100 Town Center Drive, Suite YZ, Laguna Niguel, CA 92677"})
     return text.replace("set, !", "set!")
 
 

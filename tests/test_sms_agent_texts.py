@@ -6,6 +6,7 @@ import re
 from datetime import date, time
 from pathlib import Path
 
+import clinic_fixture
 import pytest
 
 from rpt_agent.config import get_settings
@@ -32,6 +33,12 @@ class Conn:
             row = {"body": body} if body is not None else None
         elif "from practice_settings" in sql:
             row = {"booking_link_url": self.link} if self.link else None
+        elif "select bl.phone" in sql:  # clinic_directory.front_desk_phone: none on file here,
+            row = None                    # so the setting's number (test_clinic_directory covers it)
+        elif "from booking_locations" in sql:  # clinic_directory.clinic_address
+            row = next(({k: c[k] for k in ("address_1", "city", "state", "zip")}
+                        for c in clinic_fixture.row()["clinics"]
+                        if c["name"].lower() == params[0].lower()), None)
         else:
             raise AssertionError(sql)
 
@@ -87,7 +94,7 @@ def test_booked_text_with_address_and_empty_name():
                         time="9:00 AM", therapist="Alan Rome", clinic="Laguna Niguel",
                         settings=settings())
     assert text.startswith("You're all set! Tuesday, November 3 at 9:00 AM with Alan Rome at our "
-                           "Laguna Niguel office (30100 Town Center Drive, Suite YZ, Laguna Niguel).")
+                           "Laguna Niguel office (30100 Town Center Drive, Suite YZ, Laguna Niguel, CA 92677).")
     intro = texts.render(Conn({}), "intro", first_name="", settings=settings())
     assert intro.startswith("Hi, this is Elliot")
 
@@ -102,12 +109,15 @@ def test_every_contract_key_has_a_draft():
 
 
 @pytest.mark.parametrize("clinic,expected", [
-    ("Dana Point", "24582 Del Prado Avenue, Suite C, Dana Point"),
-    ("mission viejo office", "24000 Alicia Parkway, Suite 27, Mission Viejo"),
+    ("Dana Point", "24582 Del Prado Avenue, Suite C, Dana Point, CA 92629"),
+    ("mission viejo", "24000 Alicia Parkway, Suite 27, Mission Viejo, CA 92691"),
     ("Irvine", ""),
+    ("", ""),
 ])
-def test_address_for(clinic, expected):
-    assert texts.address_for(clinic) == expected
+def test_address_for_reads_the_database(clinic, expected):
+    # Owner, 2026-11-26: the address is the clinic's row (migration 059), never a list in code.
+    assert texts.address_for(Conn({}), clinic, 1) == expected
+    assert texts.address_for(None, clinic) == ""
 
 
 def test_card_round_trip_and_shape():
@@ -169,3 +179,10 @@ def test_the_old_emergency_text_is_still_an_emergency_text():
     for text in (old, texts.EMERGENCY_TEXT, " " + texts.SELF_HARM_TEXT + "\n"):
         assert texts.is_emergency_text(text)
     assert not texts.is_emergency_text("Please call 911.")
+
+
+def test_booked_text_without_an_address_on_file_has_no_empty_brackets():
+    text = texts.render(Conn({}), "booked", first_name="Sam", day="Tuesday, November 3",
+                        time="9:00 AM", therapist="Alan Rome", clinic="Irvine", address="",
+                        settings=settings())
+    assert "at our Irvine office.\n" in text and "()" not in text

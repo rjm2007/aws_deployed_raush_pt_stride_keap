@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from ..config import get_settings
 from ..db import transaction
 from ..worker import format_phone, materialize_cadence, next_due_soon
+from .clinic_directory import CASE_NOT_OFFERED, Directory, not_offered_refusal
 from .lead_review import (
     DETAIL_FIELDS,
     FRONT_DESK_REASON,
@@ -239,6 +240,7 @@ def _start_cadence(
     lead_data: dict[str, Any],
     require_new: bool = False,
     replaces_lead_id: UUID | None = None,
+    directories: dict[int, Directory] | None = None,
 ) -> ActionExecution:
     phone = format_phone(lead_data.get("phone"))
     if not phone:
@@ -276,6 +278,8 @@ def _start_cadence(
     stored_lead_type = str(
         lead_data.get("lead_type") or lead_data.get("title") or ""
     ).strip() or None
+    _refuse_not_offered(conn, practice["id"], lead_data.get("location"), stored_lead_type,
+                        directories=directories)
     # Same rule as dashboard intake: while the deployment runs in test mode
     # every new lead is a test lead (accelerated cadence, no calling-hours
     # gate). Flipping TEST_MODE off makes Sheet leads real patients again.
@@ -367,13 +371,26 @@ def _start_cadence(
     )
 
 
+def _refuse_not_offered(conn, practice_id: int, location: Any, case: Any, *,
+                        lead_id: str | None = None,
+                        directories: dict[int, Directory] | None = None) -> None:
+    """A Start / Restart for a clinic + service that clinic does not offer is refused (owner,
+    2026-11-26: Laguna Niguel only does pelvic). The rule and the sentence come from the database
+    (services/clinic_directory.py); an unknown clinic or service is left to the other checks.
+    `directories`: the Sheet poll's per-tick cache (one directory read per poll, not per row)."""
+    refused = not_offered_refusal(conn, practice_id, location, case, cache=directories)
+    if refused:
+        raise LeadActionError(422, CASE_NOT_OFFERED, refused, lead_id=lead_id)
+
+
 def _locked_lead(conn, practice_id: int, lead_id: UUID, phone: str) -> dict[str, Any]:
     normalized = format_phone(phone)
     if not normalized:
         raise LeadActionError(422, "invalid_phone", "Phone number is not valid")
     lead = conn.execute(
         "select id,practice_id,status,cadence_state,call_opt_out,sms_opt_out,phone_e164,"
-        "status_reason,needs_review from leads where id=%s and practice_id=%s for update",
+        "status_reason,needs_review,location,lead_type from leads where id=%s and practice_id=%s "
+        "for update",
         (lead_id, practice_id),
     ).fetchone()
     if not lead:
@@ -445,6 +462,7 @@ def _restart_cadence(
     phone: str,
     lead_data: dict[str, Any] | None = None,
     sheet_rules: bool = False,
+    directories: dict[int, Directory] | None = None,
 ) -> ActionExecution:
     lead = _locked_lead(conn, practice["id"], lead_id, phone)
     # A lead whose phone changed in the Sheet is never restarted on its old number (even if staff
@@ -466,6 +484,9 @@ def _restart_cadence(
     # booked, closed or in-review lead (owner, 2026-10-25): the dashboard is the place to undo.
     if sheet_rules and (refusal := _sheet_closed_refusal(lead)):
         raise refusal
+    # The lead's own clinic and case (a changed Location / Case in the Sheet is reviewed first).
+    _refuse_not_offered(conn, practice["id"], lead.get("location"), lead.get("lead_type"),
+                        lead_id=str(lead_id), directories=directories)
     was_booked = lead["status"] == "booked"
     if lead["call_opt_out"] and lead["sms_opt_out"]:
         raise LeadActionError(
@@ -691,13 +712,15 @@ def execute_lead_action(
     require_new: bool = False,
     replaces_lead_id: UUID | None = None,
     sheet_rules: bool = False,
+    directories: dict[int, Directory] | None = None,
 ) -> ActionExecution:
     """Apply one signed n8n command with a durable, replayable response.
 
     `sheet_rules`: the direct Sheet's rules (owner, 2026-10-25; sheet_direct passes it): a Restart
     on a lead in review, booked or closed by a decision is refused, and a restart chosen on the
     dashboard's review card counts for the cooldown. The n8n endpoint leaves it off (n8n mode
-    unchanged).
+    unchanged). `directories`: a per-poll clinic directory cache (practice id -> Directory) the
+    Sheet poll shares across its commands; None = read it when needed.
     """
     request_hash = _request_hash(
         action,
@@ -754,6 +777,7 @@ def execute_lead_action(
                         lead_data=lead,
                         require_new=require_new,
                         replaces_lead_id=replaces_lead_id,
+                        directories=directories,
                     )
                 elif action == "restart_cadence":
                     if lead_id is None:
@@ -766,6 +790,7 @@ def execute_lead_action(
                         phone=str(lead.get("phone") or ""),
                         lead_data=lead,
                         sheet_rules=sheet_rules,
+                        directories=directories,
                     )
                 elif action == "do_not_contact":
                     if lead_id is None:

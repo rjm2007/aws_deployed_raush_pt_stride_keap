@@ -337,6 +337,13 @@ def sheet_archive(args) -> None:
     print(json.dumps(out, indent=2))
 
 
+def sheet_lists(args) -> None:
+    """Write the DB-driven Location/Case drop-downs into the Sheet (--dry-run: plan only)."""
+    from .services import sheet_lists as lists
+
+    print(json.dumps(lists.run(get_settings(), dry_run=args.dry_run, force=args.force), indent=2))
+
+
 def main() -> None:
     configure_logging("cli")
     parser = argparse.ArgumentParser(prog="rpt")
@@ -359,6 +366,11 @@ def main() -> None:
                                     help="list (or --apply: move) finished Sheet rows to the archive")
     archive.add_argument("--apply", action="store_true")
     archive.add_argument("--days", type=int, default=None)
+    lists = subparsers.add_parser("sheet-lists",
+                                  help="write the Location/Case drop-downs from the database")
+    lists.add_argument("--dry-run", action="store_true", help="read and plan, write nothing")
+    lists.add_argument("--force", action="store_true",
+                       help='allow a Sheet whose title lacks "Copy of" (production guard)')
     test_lead = subparsers.add_parser("test-lead", help="create a consented synthetic lead")
     test_lead.add_argument("--phone", required=True)
     test_lead.add_argument("--first-name", default="Synthetic")
@@ -389,6 +401,7 @@ def main() -> None:
         "booking-demo-seed": booking_demo_seed,
         "sheet-check": sheet_check,
         "sheet-archive": lambda: sheet_archive(args),
+        "sheet-lists": lambda: sheet_lists(args),
         "agent": lambda: run_terminal(
             api_url=args.api_url,
             initial_leads=args.lead,

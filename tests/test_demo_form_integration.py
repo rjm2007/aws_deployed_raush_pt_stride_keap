@@ -22,6 +22,9 @@ def form(env, monkeypatch):  # noqa: F811 - pytest fixture injection
     monkeypatch.setenv("DASHBOARD_API_TOKEN", TOKEN)
     monkeypatch.setenv("TEST_MODE", "true")
     monkeypatch.setenv("APP_ENV", "development")
+    # This practice has no clinics in booking_locations: the .env last resort names the clinic
+    # (2026-11-26; a practice with clinics uses booking_locations.is_default).
+    monkeypatch.setenv("BOOKING_DEFAULT_CITY", "Laguna Niguel")
     get_settings.cache_clear()
     return env
 

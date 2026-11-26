@@ -65,7 +65,8 @@ class Settings(BaseSettings):
     # TEST_MODE test leads use the minutes (24 compressed hours = 24 minutes). 0 = no hold.
     cadence_hold_after_text_hours: int = Field(default=24, ge=0, le=720)
     cadence_hold_after_text_test_minutes: int = Field(default=10, ge=0, le=1440)
-    clinic_front_desk_phone: str = "(949) 276-5401"
+    # Last resort only: texts use the clinic's own booking_locations.phone (migration 059).
+    clinic_front_desk_phone: str = ""
     dashboard_public_url: str = ""
     # The Google Sheet is the only way leads come in (client, 2026-10-15): the dashboard's "Add
     # lead" is switched off unless this is turned on (local tests, emergencies).
@@ -155,11 +156,13 @@ class Settings(BaseSettings):
     # is never retried inside a live call.
     booking_stride_timeout_seconds: float = Field(default=6.0, ge=1.0, le=20.0)
     booking_tool_deadline_seconds: float = Field(default=24.0, ge=5.0, le=60.0)
-    # Stride requires an address; the client does not collect one on the call.
+    # Stride requires an address; the client does not collect one on the call. City / state / zip
+    # come from the visit's clinic (booking_locations, migration 059) and the default clinic from
+    # booking_locations.is_default; these are only the last resort when the database has none.
     booking_default_address_1: str = "Address not provided"
-    booking_default_city: str = "Laguna Niguel"
-    booking_default_state: str = "CA"
-    booking_default_zip: str = "92677"
+    booking_default_city: str = ""
+    booking_default_state: str = ""
+    booking_default_zip: str = ""
     vapi_base_url: str = "https://api.vapi.ai"
     vapi_api_key: str = ""
     vapi_assistant_id: str = ""

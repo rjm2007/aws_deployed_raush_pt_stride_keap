@@ -30,6 +30,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from .clinic_directory import not_offered_refusal
 from .lead_status import CASE_CHANGE_CODE, _practice_clock, clamp_to_business_hours, record_status
 from .review import (
     PAUSE_SKIP_REASON,
@@ -1323,8 +1324,26 @@ def _send_booking_link(conn, lead: dict, link: str) -> None:
 
 LEAD_COLUMNS = (
     "id,practice_id,full_name,phone_e164,status,status_reason,cadence_state,needs_review,"
-    "review_reason,review_flagged_at,call_opt_out,sms_opt_out,sms_disabled,is_test"
+    "review_reason,review_flagged_at,call_opt_out,sms_opt_out,sms_disabled,is_test,"
+    "location,lead_type"
 )
+# "Use new location / case" (and restart) on these reviews puts a new clinic + case on the lead.
+NEW_VALUE_CHOICES = {"use_new_value", "use_new_value_restart"}
+
+
+def _refuse_new_pair_not_offered(conn, lead: dict, code: str, details: dict) -> None:
+    """A Sheet Location / Case edit is reviewed first (lead_actions._restart_cadence), so the review
+    is where a pair the clinic does not offer must stop: "Use new location" on a Dana Point + Ortho
+    lead moved to Laguna Niguel (pelvic only) used to apply it and keep calling (breaker,
+    2026-11-26). Refused before anything changes; keep-old and front-desk choices stay allowed."""
+    if code not in ("location_changed", "case_changed"):
+        return
+    new_value = details.get("new_raw") or details.get("new_value")
+    location = new_value if code == "location_changed" else lead.get("location")
+    case = new_value if code == "case_changed" else lead.get("lead_type")
+    refused = not_offered_refusal(conn, lead["practice_id"], location, case)
+    if refused:
+        raise ReviewError(422, refused)
 
 
 def resolve_review(
@@ -1354,6 +1373,8 @@ def resolve_review(
     details = rows[0].get("details") or {}
     if choice in KEEP_OLD_NAME and not details.get("new_name"):
         details = _legacy_sheet_name(conn, lead, rows[0])
+    if choice in NEW_VALUE_CHOICES:
+        _refuse_new_pair_not_offered(conn, lead, code, details)
     note = (note or "").strip()[:500] or None
     result: dict[str, Any] = {}
     remaining = len(rows) - 1 if rows[0].get("id") is not None else 0

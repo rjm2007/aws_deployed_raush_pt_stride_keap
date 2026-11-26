@@ -119,19 +119,20 @@ def _fixed_text(conn, key: str, lead_id: str | None, settings: Settings) -> str:
     from .services import sms_agent_texts  # the agent core's module; imported when first needed
 
     link = conn.execute(
-        "select ps.booking_link_url from practice_settings ps "
+        "select ps.practice_id,ps.booking_link_url from practice_settings ps "
         "join practices p on p.id=ps.practice_id "
         "where p.id=coalesce((select practice_id from leads where id=%s),"
         "(select id from practices where slug=%s)) limit 1",
         (lead_id, settings.stride_practice_slug),
     ).fetchone()
     first = conn.execute(
-        "select coalesce(first_name,'') as first_name from leads where id=%s", (lead_id,)
+        "select coalesce(first_name,'') as first_name,location from leads where id=%s", (lead_id,)
     ).fetchone() if lead_id else None
+    # The front desk number: the lead's clinic's phone, else the default clinic's (database).
     return sms_agent_texts.render(
-        conn, key,
+        conn, key, practice_id=(link or {}).get("practice_id"), settings=settings,
+        lead_clinic=(first or {}).get("location"),
         booking_link=(link or {}).get("booking_link_url") or "",
-        front_desk_phone=settings.clinic_front_desk_phone,
         first_name=(first or {}).get("first_name", ""),
     )
 

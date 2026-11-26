@@ -46,6 +46,7 @@ from ..db import transaction
 from ..observability import WorkflowTrace
 from . import sms_agent_birthday, sms_agent_sandbox_setup
 from . import sms_agent_texts as texts
+from .clinic_directory import Directory, load_directory
 from .front_desk import CLINIC_TZ
 from .front_desk import front_desk_open as clinic_front_desk_open
 from .lead_review import SMS_FRONT_DESK_REASONS
@@ -165,6 +166,31 @@ def load_tools(path: str | None = None) -> list[dict[str, Any]]:
             tool["strict"] = inner["strict"]
         tools.append(tool)
     return tools
+
+
+def with_choices(tools: list[dict[str, Any]], directory: Directory | None) -> list[dict[str, Any]]:
+    """The tool schemas with the database's clinics and services as the `clinic` / `service` enums
+    (strict mode keeps the model to real names). The JSON file names none (owner, 2026-11-26): a
+    clinic or service staff add, rename or stop shows up here on the next reply."""
+    if directory is None:
+        return tools
+    choices = {"clinic": [c.name for c in directory.clinics],
+               "service": [s.name for s in directory.services]}
+    out = []
+    for tool in tools:
+        properties = tool.get("parameters", {}).get("properties", {})
+        if not any(name in properties for name in choices):
+            out.append(tool)
+            continue
+        properties = dict(properties)
+        for name, values in choices.items():
+            prop = properties.get(name)
+            if prop is None or not values:
+                continue
+            nullable = isinstance(prop.get("type"), list) and "null" in prop["type"]
+            properties[name] = {**prop, "enum": [*values, *([None] if nullable else [])]}
+        out.append({**tool, "parameters": {**tool["parameters"], "properties": properties}})
+    return out
 
 
 def default_client(settings: Settings):
@@ -582,17 +608,24 @@ _OTHER_PICK = re.compile(r"\b(?:mon|tues?|wed|thu|thur|thurs|fri|sat|sun)(?:day)
                          r"tomorrow|tmrw|next|week|morning|afternoon|evening)\b")
 
 
+def _clinic_today(now: datetime, timezone: str | None) -> date:
+    """Today at the lead's clinic (booking_locations.timezone): a card's "Thu" is that clinic's Thu.
+    Callers pass the visit zone, never the calling-hours zone."""
+    return now.astimezone(ZoneInfo(timezone) if timezone else CLINIC_TZ).date()
+
+
 def code_steps(lead: LeadView, history: list[Turn], tools: AgentTools, *, settled, now: datetime,
-               trace: WorkflowTrace | None = None) -> list[ToolResult]:
+               trace: WorkflowTrace | None = None, timezone: str | None = None) -> list[ToolResult]:
     """The booking steps code takes before the model runs (owner, 2026-11-04: the model chose a
     front-desk hand-off over book_visit for a plain yes in Yajat's test): a yes to the card books
     it, a failed booking hands off; a date of birth typed after our question gets the card."""
-    return (book_on_yes(lead, history, tools, now=now, trace=trace)
-            or card_after_birthday(lead, history, tools, settled=settled, now=now, trace=trace))
+    return (book_on_yes(lead, history, tools, now=now, trace=trace, timezone=timezone)
+            or card_after_birthday(lead, history, tools, settled=settled, now=now, trace=trace,
+                                   timezone=timezone))
 
 
 def book_on_yes(lead: LeadView, history: list[Turn], tools: AgentTools, *, now: datetime,
-                trace: WorkflowTrace | None = None) -> list[ToolResult]:
+                trace: WorkflowTrace | None = None, timezone: str | None = None) -> list[ToolResult]:
     """A plain yes to the card: book_visit for the card (once more after IN_PROGRESS, like the
     prompt's rule), then a booking_problem hand-off if it did not go through. Only for a lead with
     both names on file: otherwise the model passes the names from the chat."""
@@ -603,7 +636,7 @@ def book_on_yes(lead: LeadView, history: list[Turn], tools: AgentTools, *, now: 
         return []
     elliot = [turn for turn in history if turn.role == "elliot"]
     card = texts.parse_card(elliot[-1].text)
-    day = texts.card_date(card["day"], now.astimezone(CLINIC_TZ).date()) if card else None
+    day = texts.card_date(card["day"], _clinic_today(now, timezone)) if card else None
     if day is None:
         return []
     arguments = {"date": day.isoformat(), "time": card["time"], "therapist": card["therapist"],
@@ -619,7 +652,8 @@ def book_on_yes(lead: LeadView, history: list[Turn], tools: AgentTools, *, now: 
 
 
 def card_after_birthday(lead: LeadView, history: list[Turn], tools: AgentTools, *, settled,
-                        now: datetime, trace: WorkflowTrace | None = None) -> list[ToolResult]:
+                        now: datetime, trace: WorkflowTrace | None = None,
+                        timezone: str | None = None) -> list[ToolResult]:
     """The patient answered our date of birth question (it names the time) and the chat now has a
     confirmed date of birth: confirm_visit for that time. Not when their text also changes the
     pick, says no, or a card already went after the question."""
@@ -637,7 +671,7 @@ def card_after_birthday(lead: LeadView, history: list[Turn], tools: AgentTools, 
             _CLOCK_TIME.search(history[latest].text)):
         return []
     pick = texts.parse_birthday_question(history[asked].text)
-    day = texts.card_date(pick["day"], now.astimezone(CLINIC_TZ).date())
+    day = texts.card_date(pick["day"], _clinic_today(now, timezone))
     if day is None:
         return []
     return [call_tool(tools, "confirm_visit", {
@@ -744,6 +778,7 @@ def run_agent(*, lead: LeadView, history: list[Turn], tools: AgentTools, now: da
               front_desk_open: bool, settings: Settings, client=None, model: str | None = None,
               booking_link: str | None = None, timezone: str | None = None,
               services: str = "", service_aliases: str = "",
+              directory: Directory | None = None, visit_timezone: str | None = None,
               trace: WorkflowTrace | None = None) -> AgentReply:
     """One reply to the patient's latest texts. Never raises for a model problem: `error` is set.
 
@@ -752,6 +787,9 @@ def run_agent(*, lead: LeadView, history: list[Turn], tools: AgentTools, now: da
     booking made, a card opened), its fixed text is returned even if a later model round fails, so
     the patient always hears about what was done.
     """
+    # `timezone` = calling hours (Context clock, callbacks); `visit_timezone` = the lead's clinic
+    # (card days, visit dates). The same zone unless the clinic is in another zone than the practice.
+    visit_zone = visit_timezone or timezone
     deadline = time.monotonic() + settings.sms_agent_timeout_seconds
     actions: list[AgentAction] = []
     sent_first: list[str] = []
@@ -760,7 +798,7 @@ def run_agent(*, lead: LeadView, history: list[Turn], tools: AgentTools, now: da
     opted_out = False
     try:
         client = client or default_client(settings)
-        tool_specs = load_tools()
+        tool_specs = with_choices(load_tools(), directory)
         # "Date of birth confirmed in this chat" (owner, 2026-11-03: never asked again once given);
         # the tools' own reading, so the Context and the booking agree.
         state = getattr(tools, "birthday_state", None)
@@ -771,9 +809,13 @@ def run_agent(*, lead: LeadView, history: list[Turn], tools: AgentTools, now: da
             {"role": "developer", "content": load_prompt()},
             {"role": "developer", "content": context_block(
                 lead, now=now, front_desk_open=front_desk_open, booking_link=booking_link,
-                front_desk_phone=settings.clinic_front_desk_phone, timezone=timezone,
+                # The lead's clinic's phone (database); the setting only when none is on file.
+                front_desk_phone=(directory.front_desk_phone(lead.clinic) if directory else "")
+                or settings.clinic_front_desk_phone, timezone=timezone,
                 services=services, service_aliases=service_aliases,
-                birthday_confirmed=birthday)},
+                birthday_confirmed=birthday,
+                clinics=directory.directory_text() if directory else "",
+                visit_timezone=visit_zone)},
             *history_items(history, timezone),
         ]
     except Exception as exc:  # noqa: BLE001 - a missing prompt file must not crash the worker
@@ -790,7 +832,8 @@ def run_agent(*, lead: LeadView, history: list[Turn], tools: AgentTools, now: da
     # Tools code already ran for this text (2026-11-04): a second call could book twice or send a
     # second card.
     done_in_code: set[str] = set()
-    steps = code_steps(lead, history, tools, settled=settled, now=now, trace=trace)
+    steps = code_steps(lead, history, tools, settled=settled, now=now, trace=trace,
+                       timezone=visit_zone)
     for step in steps:
         actions.append(AgentAction(kind=step.kind, summary=step.summary,
                                    result_code=step.action_code or step.code, reason=step.reason))
@@ -855,7 +898,7 @@ def run_agent(*, lead: LeadView, history: list[Turn], tools: AgentTools, now: da
                 answer = without_booking_problem_lines(answer)
             verdict = _check_answer(answer, lead=lead, history=history, actions=actions,
                                     fixed=bool(sent_first or sent_last),
-                                    today=now.astimezone(CLINIC_TZ).date(),
+                                    today=_clinic_today(now, visit_zone),
                                     after_repeat="repeat" in retried,
                                     birthday_done=settled.confirmed is not None,
                                     birthday_pending=settled.pending is not None)
@@ -931,15 +974,20 @@ def reply_live(trace: WorkflowTrace, *, lead_id: str, job_id: int, settings: Set
                            (job_id,)).fetchone()
         live = load_live(conn, lead_id, now=now,
                          up_to_inbound_id=job["last_inbound_id"] if job else None)
-    desk_open = clinic_front_desk_open(live.lead.clinic, now, live.holidays)
+    directory = live.directory
+    desk_open = clinic_front_desk_open(
+        directory.clinic_or_default(live.lead.clinic) if directory else None, now, live.holidays)
     tools = LiveTools(trace, lead_id=lead_id, job_id=job_id, lead=live.lead, history=live.history,
                       settings=settings, practice_id=live.practice_id, providers=providers,
-                      birthday_history=live.birthday_history)
+                      birthday_history=live.birthday_history,
+                      front_desk_phone=directory.front_desk_phone(live.lead.clinic) if directory else "")
     trace.log("sms_agent_started", history=len(live.history), front_desk_open=desk_open)
     return run_agent(lead=live.lead, history=live.history, tools=tools, now=now,
                      front_desk_open=desk_open, settings=settings, client=client,
-                     booking_link=live.booking_link, timezone=str(CLINIC_TZ),
-                     services=live.services, service_aliases=live.service_aliases, trace=trace)
+                     booking_link=live.booking_link, timezone=live.timezone,
+                     visit_timezone=live.visit_timezone,
+                     services=live.services, service_aliases=live.service_aliases,
+                     directory=directory, trace=trace)
 
 
 # Test chat statuses -> the cadence state a real lead with that status would have.
@@ -1128,7 +1176,7 @@ def reply_sandbox(*, setup: SandboxSetup, history: list[Turn], settings: Setting
     with transaction() as conn:
         conn.execute("set transaction read only")
         row = conn.execute(
-            "select p.id,ps.holidays,ps.booking_link_url,"
+            "select p.id,p.timezone,ps.holidays,ps.booking_link_url,"
             "(select string_agg(ct.name, ', ' order by ct.name) from case_types ct "
             " where ct.practice_id=p.id and ct.is_active) as services,"
             "(select string_agg(ct.name||' = '||array_to_string(ct.aliases, ', '), '; ' "
@@ -1139,13 +1187,19 @@ def reply_sandbox(*, setup: SandboxSetup, history: list[Turn], settings: Setting
             (setup.practice_slug,),
         ).fetchone()
         booked_body = texts.template_body(conn, "booked", row["id"]) if row else None
+        directory = load_directory(conn, row["id"]) if row else None
         hand_off_bodies = tuple(texts.template_body(conn, key, row["id"])
                                 for key in _HAND_OFF_KEYS) if row else ()
-    if not row:
+    if not row or directory is None:
         return AgentReply([], [], error="practice_not_found")
+    # As for a real lead (sms_agent_context.load_live): the clock and callbacks in the practice's
+    # calling zone, visits in the test lead's clinic zone (both from the database).
+    clinic = directory.clinic_or_default(lead.clinic)
+    zone = ZoneInfo(clinic.timezone) if clinic else CLINIC_TZ
+    calling = ZoneInfo(row["timezone"]) if row.get("timezone") else zone
     clock = setup.clock
     if clock is not None and clock.tzinfo is None:
-        clock = clock.replace(tzinfo=CLINIC_TZ)
+        clock = clock.replace(tzinfo=calling)
     now = clock or datetime.now(UTC)
     earlier = earlier_in_chat(history, prior_actions, booked_body,
                               hand_off_bodies=hand_off_bodies, now=now)
@@ -1155,13 +1209,15 @@ def reply_sandbox(*, setup: SandboxSetup, history: list[Turn], settings: Setting
     elif setup.front_desk == "closed":
         desk_open = False
     else:
-        desk_open = clinic_front_desk_open(lead.clinic, now, row["holidays"] or [])
+        desk_open = clinic_front_desk_open(clinic, now, row["holidays"] or [])
     tools = SandboxTools(trace, lead=lead, history=history, practice_id=row["id"],
-                         now_local=clock.astimezone(ZoneInfo(str(CLINIC_TZ))) if clock else None,
+                         now_local=clock.astimezone(zone) if clock else None,
                          settings=settings, earlier=earlier.done,
-                         earlier_failures=earlier.failures)
+                         earlier_failures=earlier.failures,
+                         front_desk_phone=directory.front_desk_phone(lead.clinic))
     return run_agent(lead=lead, history=history, tools=tools, now=now, front_desk_open=desk_open,
                      settings=settings, client=client, model=setup.model,
-                     booking_link=row["booking_link_url"], timezone=str(CLINIC_TZ),
+                     booking_link=row["booking_link_url"], timezone=str(calling),
+                     visit_timezone=str(zone),
                      services=row["services"] or "", service_aliases=row["service_aliases"] or "",
-                     trace=trace)
+                     directory=directory, trace=trace)
