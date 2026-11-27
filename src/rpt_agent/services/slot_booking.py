@@ -78,10 +78,14 @@ NAME_PREFIXES = {"dr", "doctor", "mr", "mrs", "ms", "miss"}
 # (migration 061) decides. Filler words may come with it; any other word makes it a name.
 GENDER_WORDS = {
     "female": "female", "woman": "female", "women": "female", "lady": "female", "ladies": "female",
-    "male": "male", "man": "male", "men": "male", "gentleman": "male", "guy": "male",
+    "girl": "female",
+    "male": "male", "man": "male", "men": "male",
 }
 GENDER_FILLER = {"a", "an", "any", "the", "therapist", "therapists", "provider", "providers",
-                 "pt", "physical", "physiotherapist", "one", "someone", "please", "only", "with"}
+                 "pt", "physical", "physiotherapist", "physio", "clinician", "specialist",
+                 "practitioner", "pelvic", "health", "one", "someone", "please", "only", "with",
+                 "i", "d", "id", "would", "like", "prefer", "preferably", "rather", "want",
+                 "need", "see", "if", "possible"}
 
 
 class BookingToolError(Exception):
@@ -136,7 +140,12 @@ with lead as (
                 and (select count(*) from case_types other
                       where other.practice_id=ct.practice_id and other.is_active
                         and strpos(lower(other.name),wanted.name)>0)=1 then 1
-           when ct.is_default and not wanted.spoken then 2
+           -- Not for a case that fits several services ("pelvic": the male and the female
+           -- evaluation, 2026-11-27): that gets WHICH_SERVICE, never the default.
+           when ct.is_default and not wanted.spoken
+                and (select count(*) from case_types other
+                      where other.practice_id=ct.practice_id and other.is_active
+                        and wanted.name<>'' and strpos(lower(other.name),wanted.name)>0)<2 then 2
       end as rank
     from case_types ct, lead, wanted
     where ct.practice_id=lead.practice_id and ct.is_active
@@ -241,13 +250,15 @@ def _context_from_row(row, location_name: str | None, wanted_case: str,
             f"UNKNOWN_LOCATION: we have no clinic called {wanted}. Our clinics are {names}."
         )
     case_type = row["case_type"]
-    if not case_type and wanted_case:
-        # "pelvic" fits both pelvic evaluations (male, female; owner 2026-11-27): ask, never guess.
+    asked_case = wanted_case or str(lead.get("lead_type") or "").strip()
+    if not case_type and asked_case:
+        # "pelvic" fits both pelvic evaluations (male, female; owner 2026-11-27): ask, never guess,
+        # also for a Sheet case typed before the split.
         fits = [name for name in (row["case_type_names"] or "").split(", ")
-                if name and wanted_case.lower() in name.lower()]
+                if name and asked_case.lower() in name.lower()]
         if len(fits) > 1:
             raise ValueError(
-                f"WHICH_SERVICE: {wanted_case} could be {' or '.join(fits)}. Ask the caller which "
+                f"WHICH_SERVICE: {asked_case} could be {' or '.join(fits)}. Ask the caller which "
                 "one they need."
             )
         raise ValueError(
@@ -317,6 +328,17 @@ def wanted_gender(name: str | None) -> str | None:
     words = [token for token in _name_tokens(name or "") if token not in GENDER_FILLER]
     genders = {GENDER_WORDS.get(token) for token in words}
     return genders.pop() if words and len(genders) == 1 and None not in genders else None
+
+
+def gender_request(clinicians: list[dict[str, Any]], name: str | None) -> str | None:
+    """The gender a therapist request asks for, as match_clinicians reads it: None when the words
+    name a real therapist here, or are a name, not a gender (reviewer 2026-11-27)."""
+    gender = wanted_gender(name)
+    tokens = _name_tokens(name or "")
+    if not gender or any(all(token in _name_tokens(c["display_name"]) for token in tokens)
+                         for c in clinicians):
+        return None
+    return gender
 
 
 def no_gender_message(context: BookingContext, gender: str) -> str:
@@ -588,8 +610,15 @@ def search_slots(
         "and s.clinician_id = any(%s) and s.start_utc>=%s and s.local_date between %s and %s "
         "and (%s::time is null or s.local_time>=%s::time) "
         "and (%s::time is null or s.local_time<%s::time) "
-        "and not exists(select 1 from slot_holds h where h.slot_id=s.id and h.status='active' "
-        "and h.expires_at>now()) and " + NOT_ON_HOLIDAY_SQL + " "
+        # Not while the same therapist has an overlapping time held or booked, at any visit length:
+        # since 2026-11-27 Priya and Marcus see 30- and 45-minute visits, so a 9:00 45-minute
+        # booking also blocks the 9:00 and 9:30 30-minute times until the next sync.
+        "and not exists(select 1 from slot_holds h join availability_slots o on o.id=h.slot_id "
+        "where o.clinician_id=s.clinician_id and o.start_utc<s.end_utc and o.end_utc>s.start_utc "
+        "and h.status='active' and h.expires_at>now()) "
+        "and not exists(select 1 from availability_slots b where b.clinician_id=s.clinician_id "
+        "and b.status='booked' and b.start_utc<s.end_utc and b.end_utc>s.start_utc) "
+        "and " + NOT_ON_HOLIDAY_SQL + " "
         "order by s.start_utc,c.display_name limit 60",
         (
             context.location["id"], context.case_type["duration_minutes"], clinician_ids,
@@ -760,7 +789,7 @@ def _search(context: BookingContext, settings: Settings, *, when: str,
     pool = context.clinicians
     if clinician_name:
         pool = match_clinicians(context.clinicians, clinician_name)
-        if not pool and (gender := wanted_gender(clinician_name)):
+        if not pool and (gender := gender_request(context.clinicians, clinician_name)):
             return no_gender_message(context, gender)
         if not pool:
             names = ", ".join(c["display_name"] for c in context.clinicians)
@@ -809,7 +838,7 @@ def _offer(
                                       search.moved)
     ids = [clinician["id"] for clinician in pool]
     where = f"{context.case_type['name']} at {context.location['name']}"
-    gender = wanted_gender(clinician_name)
+    gender = gender_request(context.clinicians, clinician_name)
     who = (f" with {pool[0]['display_name']}" if clinician_name and len(pool) == 1
            else f" with a {gender} therapist" if gender else "")
     today, horizon_end = context.now_local.date(), _search_limit(context, end)
@@ -878,7 +907,7 @@ def _offer(
 
 def _no_openings(context: BookingContext, pool: list[dict[str, Any]], clinician_name: str | None,
                  note: str = "", *, days: int) -> str:
-    gender = wanted_gender(clinician_name)
+    gender = gender_request(context.clinicians, clinician_name)
     if gender and len(pool) < len(context.clinicians):
         return (
             f"NO_OPENINGS_FOR_THERAPIST: {note}No {gender} therapist has openings in the next "
@@ -929,6 +958,15 @@ def providers_text(context: BookingContext) -> str:
 # ---------------------------------------------------------------------------
 # Booking
 # ---------------------------------------------------------------------------
+
+# Another patient's live hold on an overlapping time of the same therapist (any visit length).
+OVERLAP_HOLD_SQL = (
+    "select 1 from slot_holds h join availability_slots o on o.id=h.slot_id "
+    "join availability_slots me on me.id=%s "
+    "where h.id<>%s and h.lead_id<>%s and h.status='active' and h.expires_at>now() "
+    "and o.clinician_id=me.clinician_id and o.start_utc<me.end_utc and o.end_utc>me.start_utc "
+    "limit 1"
+)
 
 @dataclass
 class Patient:
@@ -1047,18 +1085,22 @@ def open_slot(conn, context: BookingContext, call_key: str, wanted_date: date,
 
 
 def alternatives(trace: WorkflowTrace, context: BookingContext, call_key: str | None,
-                 day: date) -> str:
+                 day: date, clinician_name: str | None = None) -> str:
     """Other openings from that day on; `call_key` None = read-only (nothing remembered)."""
-    return _alternatives(trace, context, call_key, day)
+    return _alternatives(trace, context, call_key, day, clinician_name)
 
 
 def _alternatives(trace: WorkflowTrace, context: BookingContext, call_key: str | None,
-                  day: date) -> str:
+                  day: date, clinician_name: str | None = None) -> str:
     horizon_end = _search_limit(context, day)
     too_far = (_too_far_note(_spoken_date(day), horizon_end) + " "
                if day > _booking_end(context) else "")
     today = context.now_local.date()
-    ids = [c["id"] for c in context.clinicians]
+    # A gender request keeps its gender for the other times (breaker 2026-11-27: a "female
+    # therapist" got male times after TAKEN); a named therapist stays as before (any therapist).
+    gender = gender_request(context.clinicians, clinician_name)
+    pool = [c for c in context.clinicians if c.get("gender") == gender] if gender else []
+    ids = [c["id"] for c in (pool or context.clinicians)]
     with transaction() as conn:
         slots = [] if too_far else search_slots(conn, context, start=max(day, today),
                                                 end=horizon_end, clinician_ids=ids)
@@ -1382,7 +1424,7 @@ def book_slot(
     if slot is None:
         return (
             f"NOT_AVAILABLE: {_spoken_time(wanted_time)} on {_spoken_date(wanted_date)} is not "
-            f"an open time. {_alternatives(trace, context, call_key, wanted_date)}"
+            f"an open time. {_alternatives(trace, context, call_key, wanted_date, clinician_name)}"
         )
 
     # 1. Hold the slot and open the booking record (one transaction).
@@ -1392,13 +1434,21 @@ def book_slot(
             "where slot_id=%s and status='active' and expires_at<=now()",
             (slot["id"],),
         )
+        # One hold at a time per therapist: two patients holding overlapping times of different
+        # lengths (30 and 45 min, 2026-11-27) would both pass Stride's live check.
+        conn.execute("select id from clinicians where id=%s for update", (slot["clinician_id"],))
         hold = conn.execute(
             "insert into slot_holds(slot_id,lead_id,call_id,expires_at) "
             "values(%s,%s,%s,now()+%s) on conflict do nothing returning id",
             (slot["id"], lead_id, call_id, timedelta(seconds=settings.booking_hold_seconds)),
         ).fetchone()
+        clash = hold and conn.execute(OVERLAP_HOLD_SQL, (slot["id"], hold["id"], lead_id)).fetchone()
+        if clash:
+            conn.execute("delete from slot_holds where id=%s", (hold["id"],))
         taken = False
-        if not hold:
+        if clash:
+            taken = True
+        elif not hold:
             # The same patient's second request (the agent retried while the first was still
             # booking) must not hear "someone is booking that time": only another patient's
             # hold is TAKEN. Nothing is booked here either way.
@@ -1467,7 +1517,7 @@ def book_slot(
     if taken:
         return (
             f"TAKEN: someone is booking {_spoken_time(wanted_time)} on {_spoken_date(wanted_date)} "
-            f"right now. {_alternatives(trace, context, call_key, wanted_date)}"
+            f"right now. {_alternatives(trace, context, call_key, wanted_date, clinician_name)}"
         )
     hold_id = hold["id"]
     trace.log("slot_held", appointment_id=appointment_id, slot_id=slot["id"])
@@ -1483,7 +1533,8 @@ def book_slot(
         # IN_PROGRESS, after which the patient may have heard "the front desk will take care".
         if give_up("failed", error, gone=True) and voice:
             _flag_not_made(lead_id, "time taken while the caller waited", by_text=source == "sms")
-        return f"TAKEN: that time was just taken. {_alternatives(trace, context, call_key, wanted_date)}"
+        return ("TAKEN: that time was just taken. "
+                f"{_alternatives(trace, context, call_key, wanted_date, clinician_name)}")
 
     def follow_up(error: str, why: str) -> str:
         give_up("failed", error)
@@ -1687,6 +1738,12 @@ def _finish_booking(
             conn.execute("update slot_holds set status='booked' where id=%s", (hold_id,))
             conn.execute("update availability_slots set status='booked',updated_at=now() "
                          "where id=%s", (slot["id"],))
+            # The same therapist's overlapping open times of other lengths are gone too.
+            conn.execute(
+                "update availability_slots o set status='gone',updated_at=now() "
+                "from availability_slots me where me.id=%s and o.id<>me.id "
+                "and o.clinician_id=me.clinician_id and o.status='open' "
+                "and o.start_utc<me.end_utc and o.end_utc>me.start_utc", (slot["id"],))
             conn.execute("update leads set stride_patient_id=%s,stride_case_id=%s where id=%s",
                          (patient_id, case_id, lead_id))
             mark_booked(conn, lead_id, history_source)

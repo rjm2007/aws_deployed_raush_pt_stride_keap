@@ -246,9 +246,21 @@ class Directory:
             partial = [s for s in self.services if wanted in s.name.lower()]
             if len(partial) == 1:
                 return partial[0]
+            if partial:
+                # "pelvic" fits the male and the female evaluation (2026-11-27): never the default.
+                return None
         if spoken:
             return None
         return next((s for s in self.services if s.is_default), None)
+
+    def ambiguous(self, text: str | None) -> list[Service]:
+        """The services a case could mean when it names none exactly but fits several ("pelvic")."""
+        wanted = str(text or "").strip().lower()
+        if not wanted or self.service(text, spoken=True):
+            return []
+        partial = sorted((s for s in self.services if wanted in s.name.lower()),
+                         key=lambda s: s.name.lower())
+        return partial if len(partial) > 1 else []
 
     def service_by_id(self, service_id: int) -> Service | None:
         return next((s for s in self.services if s.id == service_id), None)
@@ -413,6 +425,10 @@ def not_offered_refusal(conn, practice_id: int, location: Any, case: Any, *,
         directory = load_directory(conn, practice_id)
         if cache is not None:
             cache[practice_id] = directory
+    if several := directory.ambiguous(case):
+        # A Sheet case like "pelvic" from before the male / female split: staff pick the service.
+        return (f"Case {case} could be {' or '.join(s.name for s in several)}. Pick one from the "
+                "Case drop-down.")
     return directory.not_offered(location, case)
 
 

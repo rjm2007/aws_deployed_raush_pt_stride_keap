@@ -109,3 +109,91 @@ def test_directory_tells_the_agents_each_therapists_gender():
     # Without a gender (not set yet) the text is as before.
     assert clinic_fixture.directory().therapists_text("Laguna Niguel", "pelvic") == \
         "Priya Desai, Marcus Hill"
+
+
+# --- breaker / reviewer round (2026-11-27) ------------------------------------------------------
+
+@pytest.mark.parametrize(("words", "gender"), [
+    ("I'd prefer a woman", "female"), ("prefer female", "female"), ("female physio", "female"),
+    ("a female pelvic therapist", "female"), ("female clinician", "female"), ("girl", "female"),
+    ("Guy", None), ("a gentleman", None),
+])
+def test_more_gender_phrasings(words, gender):
+    assert slot_booking.wanted_gender(words) == gender
+
+
+def test_a_gender_word_with_a_name_keeps_the_name():
+    assert sms_agent_tools.resolve_therapist(context(PRIYA, MARCUS), "female Marcus") == "Marcus Hill"
+
+
+def test_no_openings_for_a_named_therapist_names_them_even_with_a_gender_like_name():
+    man = {"id": 17, "display_name": "Man Lee", "credentials": None, "gender": "male"}
+    reply = slot_booking._no_openings(context(PRIYA, man), [man], "Man", days=31)
+    assert "Man Lee has no openings" in reply
+    assert slot_booking.gender_request([PRIYA, man], "Man") is None
+    assert slot_booking.gender_request([PRIYA, MARCUS], "a man") == "male"
+
+
+def test_sms_card_accepts_a_gender_request_for_the_cards_therapist():
+    from datetime import date, time
+
+    from rpt_agent.services import sms_agent_texts as texts
+    from rpt_agent.services.sms_agent_context import Turn
+
+    card = texts.confirm_card(date(2026, 12, 1), time(9, 0), "Priya Desai", "Laguna Niguel")
+    answered = [Turn("patient", "a female therapist please", None), Turn("elliot", card, None),
+                Turn("patient", "yes", None)]
+    for therapist in ("female", "a female therapist", "Priya"):
+        booked, why = sms_agent_tools.card_guard(answered, day="2026-12-01", time="9:00 AM",
+                                                 therapist=therapist, clinic=None)
+        assert why == "" and booked["therapist"] == "Priya Desai"
+    assert sms_agent_tools.card_guard(answered, day="2026-12-01", time="9:00 AM",
+                                      therapist="Marcus", clinic=None)[0] is None
+
+
+def three_services():
+    row = clinic_fixture.row()
+    row["services"] = [
+        {"id": 1, "name": "Physical Therapy Evaluation", "aliases": ["physical therapy", "pt"],
+         "is_default": True, "stride_appointment_type_id": 1571, "duration_minutes": 60},
+        {"id": 2, "name": "Pelvic Health Evaluation - Male",
+         "aliases": ["physical therapy - pelvic", "male pelvic floor"], "is_default": False,
+         "stride_appointment_type_id": 1570, "duration_minutes": 30},
+        {"id": 3, "name": "Pelvic Health Evaluation - Female", "aliases": ["female pelvic floor"],
+         "is_default": False, "stride_appointment_type_id": 1572, "duration_minutes": 45},
+    ]
+    row["pairs"] = [p for p in row["pairs"] if p["service_id"] != clinic_fixture.PELVIC]
+    for service_id in (2, 3):
+        for tid, name in ((clinic_fixture.PRIYA, "Priya Desai"), (clinic_fixture.MARCUS, "Marcus Hill")):
+            row["pairs"].append({"clinic_id": 101, "service_id": service_id, "therapist_id": tid,
+                                 "display_name": name, "credentials": "PT"})
+    return build_directory(1, row)
+
+
+def test_an_old_sheet_case_pelvic_is_never_the_default_service():
+    from rpt_agent.services.clinic_directory import not_offered_refusal
+
+    directory = three_services()
+    assert directory.service("pelvic") is None  # was the default Physical Therapy Evaluation
+    assert [s.name for s in directory.ambiguous("Pelvic")] == [
+        "Pelvic Health Evaluation - Female", "Pelvic Health Evaluation - Male"]
+    assert directory.service("physical therapy - pelvic").name == "Pelvic Health Evaluation - Male"
+    assert directory.ambiguous("Pelvic Health Evaluation - Male") == []
+    for clinic in ("Laguna Niguel", "Dana Point"):
+        refusal = not_offered_refusal(None, 1, clinic, "Pelvic", cache={1: directory})
+        assert refusal == ("Case Pelvic could be Pelvic Health Evaluation - Female or Pelvic Health "
+                           "Evaluation - Male. Pick one from the Case drop-down.")
+    # A case that fits nothing still gets the default, as before ("knee" from the referral).
+    assert directory.service("knee").name == "Physical Therapy Evaluation"
+    assert not_offered_refusal(None, 1, "Dana Point", "knee", cache={1: directory}) is None
+
+
+def test_sheet_case_pelvic_on_a_call_asks_which_service():
+    row = {"lead": {"location": "Laguna Niguel", "lead_type": "pelvic"},
+           "location_names": "Laguna Niguel",
+           "location": {"id": 1, "name": "Laguna Niguel", "timezone": "America/New_York"},
+           "case_type": None, "clinicians": [],
+           "case_type_names": "Pelvic Health Evaluation - Female, Pelvic Health Evaluation - Male, "
+                              "Physical Therapy Evaluation"}
+    with pytest.raises(ValueError, match="WHICH_SERVICE: pelvic could be"):
+        slot_booking._context_from_row(row, None, "", get_settings())

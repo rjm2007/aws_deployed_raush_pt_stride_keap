@@ -50,7 +50,8 @@ otherwise the default case type is used.
   (`for the month asked (on the booking calendar: July 2026)`; NOTHING_IN_RANGE the same before `for that time`).
 - The lead comes from the call (`variableValues.lead_id`), never from the model.
 - Reply starts with a code the prompt can branch on: `OPENINGS`, `NOTHING_IN_RANGE`,
-  `NO_SUCH_THERAPIST`, `NO_OPENINGS_FOR_THERAPIST`, `NO_OPENINGS`, `UNKNOWN_LOCATION`, `PAST_DATE`, `BAD_*`.
+  `NO_SUCH_THERAPIST`, `NO_THERAPIST_OF_GENDER`, `NO_OPENINGS_FOR_THERAPIST`, `NO_OPENINGS`, `UNKNOWN_LOCATION`,
+  `WHICH_SERVICE`, `PAST_DATE`, `BAD_*`. A therapist name of "female" / "male" searches that gender (2026-11-27).
 - A day (or month) past the cache (`BOOKING_CACHE_DAYS` from the booking calendar's today, so 90 days; 31 before
   2026-10-23; with `BOOKING_TODAY_OVERRIDE` the asked day is first moved onto the pinned calendar) answers
   `NOTHING_IN_RANGE: <day> is too far ahead to book yet; we can only book up to <last day>. ...` with the

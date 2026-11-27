@@ -440,7 +440,10 @@ def card_guard(history: list[Turn], *, day: str, time: str, therapist: str | Non
         return None, "the date is not the one on the read-back card"
     if texts.card_time(wanted_time) != card["time"]:
         return None, "the time is not the one on the read-back card"
-    if therapist and not same_therapist(card["therapist"], therapist):
+    # "female" / "male" (a gender request, 2026-11-27) is not a name: the card's therapist was found
+    # with that filter and the booking uses the card's therapist.
+    if (therapist and not slot_booking.wanted_gender(therapist)
+            and not same_therapist(card["therapist"], therapist)):
         return None, "the therapist is not the one on the read-back card"
     if clinic and clinic.strip().lower() not in card["clinic"].lower():
         return None, "the clinic is not the one on the read-back card"
@@ -471,7 +474,7 @@ def resolve_therapist(context: slot_booking.BookingContext, named: str | None) -
     if gender := slot_booking.wanted_gender(named):
         raise ValueError(slot_booking.no_gender_message(context, gender))
     fits = {clinician["display_name"]
-            for word in str(named).split()
+            for word in str(named).split() if not slot_booking.wanted_gender(word)
             for clinician in slot_booking.match_clinicians(clinicians, word)}
     if len(fits) == 1:
         return fits.pop()
@@ -790,7 +793,8 @@ class _BaseTools:
             if shown.strip().lower() == default_service(conn, context).strip().lower():
                 shown = None
         if slot is None:
-            others = slot_booking.alternatives(self.trace, context, self._offer_key(), wanted_day)
+            others = slot_booking.alternatives(self.trace, context, self._offer_key(), wanted_day,
+                                               therapist)
             return ToolResult(
                 f"NOT_AVAILABLE: {texts.card_time(wanted_time)} on {texts.long_day(wanted_day)} "
                 f"is not an open time{f' with {therapist}' if therapist else ''}. {others}",

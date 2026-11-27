@@ -3112,3 +3112,22 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
   hours and UTC offset stay in the calling zone (lead / practice, like the worker); visits use the
   clinic's zone, shown as an extra line when it differs. Staff assistant: visit times in the visit's
   clinic zone with its abbreviation. Tests: `test_clinic_directory_fixes.py` + new integration cases.
+
+### 2026-11-27 — Rausch services and therapist gender (owner; demo, live)
+- Services (demo data, `supabase/dev/demo_rausch_services_2026-11-27.sql`): Physical Therapy Evaluation
+  (Stride 1571, 60 min), Pelvic Health Evaluation - Male (1570, 30 min), Pelvic Health Evaluation - Female
+  (1572, 45 min); old names kept as aliases. Both pelvic services: Priya Desai + Marcus Hill at Laguna Niguel.
+- `clinicians.gender` (migration 061). A therapist request of "female" / "male" ("a female therapist",
+  "I'd prefer a woman") searches only that gender (`slot_booking.wanted_gender`, `gender_request`,
+  `match_clinicians`; a real name always wins); other times after NOT_AVAILABLE / TAKEN keep the gender;
+  `NO_THERAPIST_OF_GENDER`. Directory, `clinic_therapists` and PROVIDERS show each gender.
+- A case that fits several services ("pelvic") is never the default any more: spoken or from the Sheet,
+  the call gets `WHICH_SERVICE`; Sheet Start / Restart is refused ("Case Pelvic could be ... Pick one from
+  the Case drop-down", `Directory.ambiguous`).
+- One therapist now has two visit lengths: a search skips times overlapping the same therapist's active
+  hold or booked slot at any length, a booking marks those overlapping open times gone, and holds lock
+  the clinician row (`OVERLAP_HOLD_SQL`) so two patients can't hold overlapping times.
+- SMS agent: same filter (`resolve_therapist`, `card_guard` accepts "female" for the card's therapist),
+  prompt line and tool codes. Voice: Vapi copy 7938038b (asks once for a preferred therapist).
+- Keap demo mapping: 1572 now uses the pelvic tags (was "PT Premium").
+- Tests: `test_therapist_gender.py`, `test_therapist_gender_integration.py`.
