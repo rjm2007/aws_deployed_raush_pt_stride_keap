@@ -1876,8 +1876,10 @@ def test_dashboard_clinics_lists_the_directory(monkeypatch):
         "phone": "(949) 276-5401", "timezone": "America/New_York",
         "services": [{"id": 2, "name": "Physical Therapy - Pelvic"}],
         "therapists": [
-            {"id": 11, "name": "Priya Desai", "credentials": "PT", "services": ["Physical Therapy - Pelvic"]},
-            {"id": 12, "name": "Marcus Hill", "credentials": "PT", "services": ["Physical Therapy - Pelvic"]},
+            {"id": 11, "name": "Priya Desai", "credentials": "PT", "gender": None,
+             "services": ["Physical Therapy - Pelvic"]},
+            {"id": 12, "name": "Marcus Hill", "credentials": "PT", "gender": None,
+             "services": ["Physical Therapy - Pelvic"]},
         ]}
     assert body["services"] == [{"id": 1, "name": "Physical Therapy"},
                                 {"id": 2, "name": "Physical Therapy - Pelvic"}]

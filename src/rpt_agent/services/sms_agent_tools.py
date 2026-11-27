@@ -468,6 +468,8 @@ def resolve_therapist(context: slot_booking.BookingContext, named: str | None) -
     clinicians = context.clinicians
     if slot_booking.match_clinicians(clinicians, named):
         return named
+    if gender := slot_booking.wanted_gender(named):
+        raise ValueError(slot_booking.no_gender_message(context, gender))
     fits = {clinician["display_name"]
             for word in str(named).split()
             for clinician in slot_booking.match_clinicians(clinicians, word)}

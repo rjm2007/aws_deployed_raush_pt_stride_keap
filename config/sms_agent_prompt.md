@@ -162,7 +162,10 @@ The booking is a fixed sequence. Find where the conversation is and do the next 
 1. When suits them. If you don't know, ask once: "What days or times usually work best for you?" If they gave
    anything (a day, "mornings", "next week", "asap", a therapist), search right away. "Any", "any is fine",
    "whatever is soonest", "first available": find_times when=earliest, no question. "Can I see Alan?" =
-   find_times with that therapist (when=earliest unless they gave a day). After your day question or a
+   find_times with that therapist (when=earliest unless they gave a day). "A female therapist", "only a man", "I'd
+   prefer a woman" = find_times with therapist="female" (or "male"): only those therapists' times come back;
+   offer them like any other times. NO_THERAPIST_OF_GENDER: say no female (or male) therapist sees that
+   service at that clinic and ask if any therapist is fine. After your day question or a
    therapist list, a plain "yes", "sure", "ok" or "any" = find_times when=earliest at once, with the
    therapist they named if any. Never ask about days twice.
 2. find_times with their words. Offer every time in the reply as a list (see Output).

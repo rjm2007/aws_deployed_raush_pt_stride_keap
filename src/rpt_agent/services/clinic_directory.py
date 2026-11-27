@@ -41,7 +41,7 @@ with clinics as (
 ), pairs as (
   -- The same joins as v_location_services, plus the therapist (the view has one row per service).
   select ca.booking_location_id as clinic_id,ca.case_type_id as service_id,c.id as therapist_id,
-         c.display_name,c.credentials
+         c.display_name,c.credentials,c.gender
   from clinician_assignments ca
   join clinics on clinics.id=ca.booking_location_id
   join services on services.id=ca.case_type_id
@@ -80,10 +80,13 @@ class Therapist:
     name: str
     credentials: str | None
     services: tuple[str, ...]   # service names this therapist does at this clinic
+    gender: str | None = None   # female / male (migration 061); None = not set
 
     @property
     def label(self) -> str:
-        return f"{self.name} ({self.credentials})" if self.credentials else self.name
+        """"Priya Desai (PT, female)": the agents answer "a female therapist?" from it."""
+        extras = [part for part in (self.credentials, self.gender) if part]
+        return f"{self.name} ({', '.join(extras)})" if extras else self.name
 
 
 @dataclass(frozen=True)
@@ -286,7 +289,7 @@ class Directory:
         # know "Dr X only does pelvic" from this line (owner, 2026-11-26).
         several = len(clinic.service_names) > 1
         parts.append("Therapists: " + (", ".join(
-            f"{t.label[:-1]}; {', '.join(t.services)})" if several and t.credentials
+            f"{t.label[:-1]}; {', '.join(t.services)})" if several and t.label != t.name
             else f"{t.name} ({', '.join(t.services)})" if several
             else t.label
             for t in clinic.therapists) or "none") + ".")
@@ -305,7 +308,8 @@ class Directory:
         clinic = self.clinic(location)
         if not clinic:
             return ""
-        return ", ".join(t.name for t in clinic.therapists_for(self.service(case)))
+        return ", ".join(f"{t.name} ({t.gender})" if t.gender else t.name
+                         for t in clinic.therapists_for(self.service(case)))
 
     def call_variables(self, location: str | None, case: str | None) -> dict[str, str]:
         """The Vapi call variables (contract with the voice agent's prompt)."""
@@ -324,7 +328,8 @@ def clinics_payload(directory: Directory) -> dict[str, Any]:
             "phone": c.phone, "timezone": c.timezone,
             "services": [{"id": s.id, "name": s.name} for s in c.services],
             "therapists": [{"id": t.id, "name": t.name, "credentials": t.credentials,
-                            "services": list(t.services)} for t in c.therapists],
+                            "gender": t.gender, "services": list(t.services)}
+                           for t in c.therapists],
         } for c in directory.clinics],
         "services": [{"id": s.id, "name": s.name} for s in directory.services],
     }
@@ -353,7 +358,8 @@ def build_directory(practice_id: int | None, row: dict[str, Any] | None) -> Dire
         if service not in offered.setdefault(clinic_id, []):
             offered[clinic_id].append(service)
         person = people.setdefault(clinic_id, {}).setdefault(int(pair["therapist_id"]), {
-            "name": pair["display_name"], "credentials": pair.get("credentials"), "services": []})
+            "name": pair["display_name"], "credentials": pair.get("credentials"),
+            "gender": pair.get("gender"), "services": []})
         if service.name not in person["services"]:
             person["services"].append(service.name)
     clinics = []
@@ -362,7 +368,7 @@ def build_directory(practice_id: int | None, row: dict[str, Any] | None) -> Dire
         mine = sorted(offered.get(clinic_id, []), key=lambda s: s.name.lower())
         therapists = tuple(
             Therapist(id=tid, name=p["name"], credentials=p["credentials"],
-                      services=tuple(sorted(p["services"], key=str.lower)))
+                      services=tuple(sorted(p["services"], key=str.lower)), gender=p.get("gender"))
             for tid, p in people.get(clinic_id, {}).items())
         clinics.append(Clinic(
             id=clinic_id, name=c["name"], timezone=c["timezone"], address_1=c.get("address_1"),

@@ -67,7 +67,7 @@
             "string",
             "null"
           ],
-          "description": "Only if they asked for a particular therapist: the name as they wrote it. Otherwise null."
+          "description": "Only if they asked for a particular therapist: the name as they wrote it, or \"female\" / \"male\" if they asked for a female or male therapist. Otherwise null."
         },
         "clinic": {
           "type": [

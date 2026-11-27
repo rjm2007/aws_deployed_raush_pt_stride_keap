@@ -73,6 +73,15 @@ SMS_OFFER_MEMORY = timedelta(hours=24)
 def offer_memory(call_key: str) -> timedelta:
     return SMS_OFFER_MEMORY if call_key.startswith(SMS_CONVERSATION_PREFIX) else OFFER_MEMORY
 NAME_PREFIXES = {"dr", "doctor", "mr", "mrs", "ms", "miss"}
+# A request for a female or male therapist instead of a name (owner, 2026-11-27): "a female
+# therapist", "male", "a woman". The agents pass it as the therapist name; clinicians.gender
+# (migration 061) decides. Filler words may come with it; any other word makes it a name.
+GENDER_WORDS = {
+    "female": "female", "woman": "female", "women": "female", "lady": "female", "ladies": "female",
+    "male": "male", "man": "male", "men": "male", "gentleman": "male", "guy": "male",
+}
+GENDER_FILLER = {"a", "an", "any", "the", "therapist", "therapists", "provider", "providers",
+                 "pt", "physical", "physiotherapist", "one", "someone", "please", "only", "with"}
 
 
 class BookingToolError(Exception):
@@ -137,7 +146,8 @@ select row_to_json(lead) as lead,
        (select row_to_json(loc) from loc) as location,
        (select row_to_json(kind) from kind) as case_type,
        (select coalesce(json_agg(json_build_object('id',c.id,'stride_user_id',c.stride_user_id,
-                'display_name',c.display_name,'credentials',c.credentials,'bio',c.bio)
+                'display_name',c.display_name,'credentials',c.credentials,'bio',c.bio,
+                'gender',c.gender)
                 order by c.display_name),'[]'::json)
           from clinician_assignments ca join clinicians c on c.id=ca.clinician_id and c.is_active
          where ca.is_active and ca.booking_location_id=(select id from loc)
@@ -232,6 +242,14 @@ def _context_from_row(row, location_name: str | None, wanted_case: str,
         )
     case_type = row["case_type"]
     if not case_type and wanted_case:
+        # "pelvic" fits both pelvic evaluations (male, female; owner 2026-11-27): ask, never guess.
+        fits = [name for name in (row["case_type_names"] or "").split(", ")
+                if name and wanted_case.lower() in name.lower()]
+        if len(fits) > 1:
+            raise ValueError(
+                f"WHICH_SERVICE: {wanted_case} could be {' or '.join(fits)}. Ask the caller which "
+                "one they need."
+            )
         raise ValueError(
             f"UNKNOWN_SERVICE: we don't book {wanted_case}. Our services are "
             f"{row['case_type_names'] or 'none'}. Ask which one they need."
@@ -293,15 +311,44 @@ def _name_tokens(value: str) -> list[str]:
     return [token for token in tokens if token not in NAME_PREFIXES]
 
 
+def wanted_gender(name: str | None) -> str | None:
+    """'female' / 'male' when the words ask for a therapist's gender, not a name ("a female
+    therapist", "Male", "a woman please"); None for a name or a mix ("female or male")."""
+    words = [token for token in _name_tokens(name or "") if token not in GENDER_FILLER]
+    genders = {GENDER_WORDS.get(token) for token in words}
+    return genders.pop() if words and len(genders) == 1 and None not in genders else None
+
+
+def no_gender_message(context: BookingContext, gender: str) -> str:
+    """No therapist of that gender sees this service at this clinic."""
+    names = ", ".join(_described(c) for c in context.clinicians)
+    return (
+        f"NO_THERAPIST_OF_GENDER: no {gender} therapist sees {context.case_type['name']} patients "
+        f"at {context.location['name']}. Therapists there: {names}. Tell the caller, then ask if any "
+        "therapist is fine and search again without a therapist."
+    )
+
+
+def _described(clinician: dict[str, Any]) -> str:
+    gender = clinician.get("gender")
+    return f"{clinician['display_name']} ({gender})" if gender else clinician["display_name"]
+
+
 def match_clinicians(clinicians: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
-    """Every word the caller said must appear in the clinician's name ('Dr. Nguyen', 'Thao')."""
+    """Every word the caller said must appear in the clinician's name ('Dr. Nguyen', 'Thao'); a
+    gender request ("a female therapist") matches every clinician of that gender."""
     wanted = _name_tokens(name)
     if not wanted:
         return []
-    return [
+    named = [
         clinician for clinician in clinicians
         if all(token in _name_tokens(clinician["display_name"]) for token in wanted)
     ]
+    # A real name wins ("Guy Smith" is a person); only then the words as a gender.
+    gender = None if named else wanted_gender(name)
+    if gender:
+        return [clinician for clinician in clinicians if clinician.get("gender") == gender]
+    return named
 
 
 # ---------------------------------------------------------------------------
@@ -713,6 +760,8 @@ def _search(context: BookingContext, settings: Settings, *, when: str,
     pool = context.clinicians
     if clinician_name:
         pool = match_clinicians(context.clinicians, clinician_name)
+        if not pool and (gender := wanted_gender(clinician_name)):
+            return no_gender_message(context, gender)
         if not pool:
             names = ", ".join(c["display_name"] for c in context.clinicians)
             return (
@@ -760,7 +809,9 @@ def _offer(
                                       search.moved)
     ids = [clinician["id"] for clinician in pool]
     where = f"{context.case_type['name']} at {context.location['name']}"
-    who = f" with {pool[0]['display_name']}" if clinician_name and len(pool) == 1 else ""
+    gender = wanted_gender(clinician_name)
+    who = (f" with {pool[0]['display_name']}" if clinician_name and len(pool) == 1
+           else f" with a {gender} therapist" if gender else "")
     today, horizon_end = context.now_local.date(), _search_limit(context, end)
     too_far = start > _booking_end(context)
     # The calendar and last-bookable-day note only where it is needed: a too-far reply, and a search
@@ -827,6 +878,13 @@ def _offer(
 
 def _no_openings(context: BookingContext, pool: list[dict[str, Any]], clinician_name: str | None,
                  note: str = "", *, days: int) -> str:
+    gender = wanted_gender(clinician_name)
+    if gender and len(pool) < len(context.clinicians):
+        return (
+            f"NO_OPENINGS_FOR_THERAPIST: {note}No {gender} therapist has openings in the next "
+            f"{days} days. Ask if any other therapist is fine, then search again without a "
+            "therapist name."
+        )
     if clinician_name and len(pool) < len(context.clinicians):
         return (
             f"NO_OPENINGS_FOR_THERAPIST: {note}{pool[0]['display_name']} has no openings in the "
@@ -857,7 +915,8 @@ def providers_text(context: BookingContext) -> str:
     people = []
     for clinician in context.clinicians:
         details = "; ".join(
-            part for part in (clinician.get("credentials"), clinician.get("bio")) if part
+            part for part in (clinician.get("gender"), clinician.get("credentials"),
+                              clinician.get("bio")) if part
         )
         people.append(f"{clinician['display_name']}" + (f" ({details})" if details else ""))
     return (
