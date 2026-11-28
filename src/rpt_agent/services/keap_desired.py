@@ -285,9 +285,11 @@ def compute_desired(
     is_male = sex in {"m", "male", "o", "other"}
     tags: set[str] = set()
     status = lead.get("status")
-    if status == "do_not_contact":
-        # Only reached with the tag set. They asked us to stop: the one tag whose automation stops
-        # all marketing, even with a visit booked.
+    if status == "do_not_contact" and not live:
+        # Only reached with the tag set. They asked us to stop and nothing is booked: the one tag
+        # whose automation stops all marketing. A booked patient keeps Booked / Completed: our
+        # outreach already ended at the booking, and Abandoned Lead could stop their visit
+        # reminders (owner, 2026-11-28; was: Abandoned Lead even with a visit booked).
         tags.add(str(abandoned_tag))
     else:
         for a in tag_pool:

@@ -372,10 +372,29 @@ def test_do_not_contact_goes_to_keap_with_abandoned_lead_only():
     assert not run(lead(status="do_not_contact"), settings=STATUS_TAGS, synced_before=True).freeze
 
 
-def test_do_not_contact_wins_over_a_booked_visit():
-    # They asked us to stop: only the tag whose automation stops all marketing.
-    assert tags_of(lead(status="do_not_contact"),
-                   appts=[appt(2), appt(1, days=-2, status="Checked In")]) == [ABANDONED]
+@pytest.mark.parametrize("visits", [
+    [appt(2)],
+    [appt(2), appt(1, days=-0.5, status="Checked In")],
+    [appt(1, days=-0.5, status="Checked In")],
+])
+def test_a_booked_patient_who_says_do_not_contact_stays_booked(visits):
+    # Owner, 2026-11-28: booked is booked. Our outreach already ended at the booking, and Abandoned
+    # Lead could stop their visit reminders. Same tags as a booked lead, no Pending, no Abandoned.
+    stopped = tags_of(lead(status="do_not_contact"), appts=visits)
+    assert stopped == tags_of(lead(status="booked"), appts=visits)
+    assert ABANDONED not in stopped and PENDING not in stopped
+
+
+@pytest.mark.parametrize("visit", [appt(2, status="Cancel"), appt(2, status="Late Cancel"),
+                                   appt(2, deleted=True), appt(2, days=-0.5, status="No Show")])
+def test_do_not_contact_after_the_visit_fell_through_is_abandoned(visit):
+    # Nothing booked any more: they asked us to stop, so not Cancelled / NoShow ("please rebook").
+    assert tags_of(lead(status="do_not_contact"), appts=[visit]) == [ABANDONED]
+
+
+def test_do_not_contact_with_a_visit_from_before_go_live_is_abandoned():
+    # History before keap_sync_start_at never tags anyone, so it is not "booked" either.
+    assert tags_of(lead(status="do_not_contact"), appts=[appt(2, days=-3)]) == [ABANDONED]
 
 
 def test_wrong_number_gets_bad_phone_but_a_booked_visit_wins():

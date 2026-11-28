@@ -3131,3 +3131,13 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
   prompt line and tool codes. Voice: Vapi copy 7938038b (asks once for a preferred therapist).
 - Keap demo mapping: 1572 now uses the pelvic tags (was "PT Premium").
 - Tests: `test_therapist_gender.py`, `test_therapist_gender_integration.py`.
+
+### 2026-11-28 — Keap: a booked patient who says Do Not Contact stays Booked (owner; demo)
+
+- `keap_desired.compute_desired`: `do_not_contact` -> Abandoned Lead only while nothing is live (booked, not
+  cancelled / deleted / no-show, after go-live). With a live visit: the booked lead's tags (Booked, Completed after
+  check-in), no Abandoned, no Pending. Reason (owner): our outreach already ended at the booking; Abandoned Lead
+  could stop their visit reminders. A visit that fell through -> Abandoned, not Cancelled / NoShow.
+- Restart after AI Gave Up -> New Evaluation Booked again (Keap admin, call of 2026-11-16: treat as brand new), E-71.
+- Tests: `test_keap_desired.py` (booked / fell through / before go-live), chain `test_a_booked_patient_marked_do_not_contact...`,
+  `test_do_not_contact_on_a_cancelled_visit...`, `test_a_restart_after_ai_gave_up...`.
