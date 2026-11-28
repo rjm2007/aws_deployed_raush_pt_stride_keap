@@ -1027,6 +1027,76 @@ def test_do_not_contact_from_the_sheet_shows_abandoned_lead(michelle):
     assert chain.tags(chain.contact(lead)) == {ABANDONED}
 
 
+def test_a_booked_patient_marked_do_not_contact_stays_booked_then_completed(michelle):
+    # Owner, 2026-11-28: booked is booked; Abandoned Lead only while nothing is booked.
+    chain = michelle
+    name = f"Chain{chain.run}"
+    lead = chain.sheet_lead("Booked", name, email=f"bookedstop.{chain.run}@example.test")
+    pid = chain.stride_patient("Booked", name)
+    aid = chain.stride_appt(pid, 3)
+    chain.stride_tick(); chain.keap_tick()
+    assert chain.tags(chain.contact(lead)) == {IE_BOOKED}
+    chain.fake.requests.clear()
+    response = chain.sheet("do_not_contact", lead_id=lead, **chain.lead_data(lead))
+    assert response.status_code in (200, 201), response.text
+    chain.keap_tick()
+    assert chain.dashboard(lead)["status"] == "do_not_contact"
+    assert chain.tags(chain.contact(lead)) == {IE_BOOKED}
+    assert not [p for _, p in chain.fake.requests if p.endswith(":applyTags")]
+    # The Stride import books any linked lead with a visit still to come (stride_leads, older rule),
+    # also this one: the opt-outs stay, Keap stays Booked either way.
+    chain.stride_appt(pid, 3, aid=aid, status="Checked In")
+    chain.stride_tick(); chain.keap_tick()
+    assert chain.dashboard(lead)["status"] == "booked"
+    assert chain.tags(chain.contact(lead)) == {IE_DONE}
+    assert _removes(chain) == []
+
+
+def test_do_not_contact_on_a_cancelled_visit_shows_abandoned_lead(michelle):
+    chain = michelle
+    name = f"Chain{chain.run}"
+    lead = chain.sheet_lead("Gone", name, email=f"gone.{chain.run}@example.test")
+    pid = chain.stride_patient("Gone", name)
+    aid = chain.stride_appt(pid, 4)
+    chain.stride_tick(); chain.keap_tick()
+    chain.stride_appt(pid, 4, aid=aid, status="Cancel")
+    chain.stride_tick(); chain.keap_tick()
+    assert chain.tags(chain.contact(lead)) == {CANCELLED}
+    response = chain.sheet("do_not_contact", lead_id=lead, **chain.lead_data(lead))
+    assert response.status_code in (200, 201), response.text
+    chain.keap_tick()
+    assert chain.tags(chain.contact(lead)) == {ABANDONED}
+
+
+def test_a_restart_after_ai_gave_up_is_a_new_lead_again(michelle):
+    # Michelle, call of 2026-11-16: AI Gave Up makes a task for her team; if staff restart the lead
+    # it is treated as brand new, so New Evaluation Booked again (her automation took it off).
+    chain = michelle
+    lead = chain.sheet_lead("Back", f"Chain{chain.run}", email=f"back.{chain.run}@example.test")
+    chain.keap_tick()
+    assert chain.tags(chain.contact(lead)) == {PENDING}
+    chain.db.execute("update outreach_events set status='skipped' where lead_id=%s "
+                     "and status='planned'", (lead,))
+    chain.db.execute("update leads set status='closed_no_response',cadence_state='completed' "
+                     "where id=%s", (lead,))
+    chain.keap_tick()
+    assert chain.tags(chain.contact(lead)) == {GAVE_UP}
+    response = chain.sheet("restart_cadence", lead_id=lead, **chain.lead_data(lead))
+    assert response.status_code in (200, 201), response.text
+    chain.keap_tick()
+    assert chain.dashboard(lead)["status"] in {"new", "in_progress"}
+    assert chain.tags(chain.contact(lead)) == {PENDING}
+    chain.agree_status(lead)
+    # And it can give up again: AI Gave Up goes out a second time (its task again).
+    chain.db.execute("update outreach_events set status='skipped' where lead_id=%s "
+                     "and status='planned'", (lead,))
+    chain.db.execute("update leads set status='closed_no_response',cadence_state='completed' "
+                     "where id=%s", (lead,))
+    chain.keap_tick()
+    assert chain.tags(chain.contact(lead)) == {GAVE_UP}
+    assert _removes(chain) == []
+
+
 def test_a_finished_cadence_still_shows_ai_gave_up(michelle):
     chain = michelle
     lead = chain.sheet_lead("Done", f"Chain{chain.run}", email=f"done.{chain.run}@example.test")

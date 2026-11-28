@@ -2986,3 +2986,13 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
   was created (was: only while still in the future), so a returning patient stays Booked / gets Completed after
   the visit; carried cancels and no-shows are skipped; `_SELECT_ROWS` re-plans the new lead when an older
   same-number lead's visit changes.
+
+### 2026-11-28 — Keap: a booked patient who says Do Not Contact stays Booked (owner; demo)
+
+- `keap_desired.compute_desired`: `do_not_contact` -> Abandoned Lead only while nothing is live (booked, not
+  cancelled / deleted / no-show, after go-live). With a live visit: the booked lead's tags (Booked, Completed after
+  check-in), no Abandoned, no Pending. Reason (owner): our outreach already ended at the booking; Abandoned Lead
+  could stop their visit reminders. A visit that fell through -> Abandoned, not Cancelled / NoShow.
+- Restart after AI Gave Up -> New Evaluation Booked again (Keap admin, call of 2026-11-16: treat as brand new), E-71.
+- Tests: `test_keap_desired.py` (booked / fell through / before go-live), chain `test_a_booked_patient_marked_do_not_contact...`,
+  `test_do_not_contact_on_a_cancelled_visit...`, `test_a_restart_after_ai_gave_up...`.
