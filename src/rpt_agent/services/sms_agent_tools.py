@@ -100,6 +100,17 @@ ALL_CONTACT_NOTE = "no contact at all"
 # I'll wait" got a second hand-off). Within these windows the tool does not act again.
 HAND_OFF_REPEAT_WINDOW = timedelta(hours=24)
 EMERGENCY_REPEAT_WINDOW = timedelta(hours=1)
+# _earlier key: any front-desk hand-off earlier in the conversation (a later wants_person repeats it).
+ANY_HAND_OFF = "hand_off:*"
+# Cards that also sent our front desk text and have the front desk reach out (round-6 check, owner
+# 2026-11-29): Elliot's own card (not an emergency), a case change, and a booking by text the front
+# desk finishes (FOLLOW_UP / UNCONFIRMED / PATIENT_EXISTS: unclear, refused or not made).
+ANY_HAND_OFF_CODES = ("sms_front_desk", "case_change_asked", "booking_unclear",
+                      "booking_patient_exists", "booking_failed")
+# A FOLLOW_UP / UNCONFIRMED / PATIENT_EXISTS that sent the booking_problem front desk text: in this
+# reply (done_here) and earlier in the test chat (sms_agent.earlier_in_chat). Only a later
+# wants_person reads it; a booking_problem hand-off after it acts as before.
+BOOKING_FRONT_DESK = "booking:front_desk"
 ALREADY_HANDED_OFF = ("ALREADY_HANDED_OFF: the front desk already has this; no new card was opened and "
                       "no text was sent. Answer the new text briefly, or NO_REPLY for thanks.")
 # Yajat's test, 2026-11-05: "can I talk to the front desk" after a hand-off got "Our front desk
@@ -693,6 +704,14 @@ class _BaseTools:
     def _hand_off_repeat(self, reason: str) -> bool:
         # A different case reported on an earlier reply is the same thing for the front desk; in
         # this reply the case change report comes first and the hand-off still sends its text.
+        if reason == "wants_person" and (
+                any(key.startswith("hand_off:") or key == BOOKING_FRONT_DESK
+                    for key in self.done_here)
+                or self._earlier(ANY_HAND_OFF)):
+            # Round-5 check k10 (owner, 2026-11-29): "can I talk to the front desk?" after an
+            # insurance hand-off opened a second card and sent the front desk text again. Any
+            # open front-desk card already has them calling back; other reasons still act.
+            return True
         return self._repeat(f"hand_off:{reason}",
                             *(("case_change",) if reason == "different_case" else ()))
 
@@ -1016,24 +1035,32 @@ class LiveTools(_BaseTools):
 
         A card staff (or Elliot) already resolved is no repeat (review, 2026-11-02): the patient
         asking again after that is a new request, so it gets a new card and the front desk text."""
+        skip = None  # a reason the look-back leaves out (only ANY_HAND_OFF: emergency cards)
         if key == "case_change":
-            code, reason, window, open_only = (CASE_CHANGE_CODE, None, HAND_OFF_REPEAT_WINDOW,
-                                               True)
+            codes, reason, window, open_only = ([CASE_CHANGE_CODE], None, HAND_OFF_REPEAT_WINDOW,
+                                                True)
+        elif key == ANY_HAND_OFF:
+            # Any open card that sent our front desk text (not an emergency one), earlier replies.
+            codes, reason, window, open_only = (list(ANY_HAND_OFF_CODES), None,
+                                                HAND_OFF_REPEAT_WINDOW, True)
+            skip = "emergency"
         elif key == "emergency":
-            code, reason, window, open_only = (SMS_FRONT_DESK_CODE, "emergency",
-                                               EMERGENCY_REPEAT_WINDOW, False)
+            codes, reason, window, open_only = ([SMS_FRONT_DESK_CODE], "emergency",
+                                                EMERGENCY_REPEAT_WINDOW, False)
         else:
-            code, reason, window, open_only = (SMS_FRONT_DESK_CODE, key.split(":", 1)[1],
-                                               HAND_OFF_REPEAT_WINDOW, True)
+            codes, reason, window, open_only = ([SMS_FRONT_DESK_CODE], key.split(":", 1)[1],
+                                                HAND_OFF_REPEAT_WINDOW, True)
         # This job's own cards (a case change reported a moment ago in this reply) are not
         # "earlier": the hand-off after it still sends the front desk text once.
         with self._conn() as conn:
             row = conn.execute(
-                "select exists(select 1 from lead_reviews where lead_id=%s and code=%s "
+                "select exists(select 1 from lead_reviews where lead_id=%s and code=any(%s) "
                 "and (%s::text is null or details->>'reason'=%s) "
+                "and (%s::text is null or coalesce(details->>'reason','')<>%s) "
                 "and coalesce(details->>'conversation',details->>'call_id','')<>%s "
                 "and flagged_at>now()-%s::interval and (not %s or resolved_at is null)) as found",
-                (self.lead_id, code, reason, reason, self.report_key, window, open_only),
+                (self.lead_id, codes, reason, reason, skip, skip, self.report_key, window,
+                 open_only),
             ).fetchone()
         return bool(row and row["found"])
 
@@ -1101,6 +1128,7 @@ class LiveTools(_BaseTools):
             self.trace.log("sms_agent_booking_error", error_category=type(exc).__name__)
             slot_booking.flag_booking_error(self.lead_id)
             self.booking_flagged = True
+            self.done_here.add(BOOKING_FRONT_DESK)  # our front desk text went (round-6 check)
             return ToolResult("FOLLOW_UP: the booking could not be finished. The front desk text was "
                               "sent.", "book", f"Booking failed: {when}",
                               fixed_texts=[self._hand_off_text("booking_problem")])
@@ -1122,6 +1150,7 @@ class LiveTools(_BaseTools):
             # The booking engine already opened the Needs Review card (Booking group); the patient
             # is told the front desk will take care of it whatever the model does next.
             self.booking_flagged = True
+            self.done_here.add(BOOKING_FRONT_DESK)  # our front desk text went (round-6 check)
             result.fixed_texts = [self._hand_off_text("booking_problem")]
         return result
 
@@ -1277,6 +1306,9 @@ class SandboxTools(_BaseTools):
         return super().search_todays()
 
     def _earlier(self, key: str) -> bool:
+        if key == ANY_HAND_OFF:
+            return any(done.startswith("hand_off:") or done in ("case_change", BOOKING_FRONT_DESK)
+                       for done in self.earlier)
         if key.startswith("hand_off:"):
             reason = key.split(":", 1)[1]
             kind = "front_desk" if reason in FRONT_DESK_BOOKABLE_REASONS else "paused"

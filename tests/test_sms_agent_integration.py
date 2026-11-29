@@ -255,6 +255,11 @@ def test_failed_booking_flags_the_lead_by_text_and_sends_the_front_desk_text(env
     assert handed.code == "HANDED_OFF"
     assert env.one("select count(*) as n from lead_reviews where lead_id=%s and resolved_at is null",
                    lead_id)["n"] == 1
+    # Round-6 check P8: "can I talk to the front desk?" in the same reply: no card, no text.
+    person = call_tool(tools, "hand_off", {"reason": "wants_person"})
+    assert person.code == "ALREADY_HANDED_OFF" and person.fixed_texts == []
+    assert env.one("select count(*) as n from lead_reviews where lead_id=%s and resolved_at is null",
+                   lead_id)["n"] == 1
 
 
 def test_taken_time_offers_others(env):
@@ -799,8 +804,13 @@ def test_live_hand_off_case_change_and_emergency_are_not_repeated_on_a_later_rep
     assert again.code == "ALREADY_HANDED_OFF" and again.fixed_texts == []
     assert env.one("select count(*) as n from lead_reviews where lead_id=%s", lead_id)["n"] == 1
     # Another reason is something new for the front desk.
-    other = call_tool(env.live(lead_id, [], job_id=2), "hand_off", {"reason": "wants_person"})
+    other = call_tool(env.live(lead_id, [], job_id=2), "hand_off", {"reason": "unknown_question"})
     assert other.code == "HANDED_OFF" and other.fixed_texts
+    # k10 (owner 2026-11-29): "can I talk to the front desk?" after a hand-off: no second card.
+    person = call_tool(env.live(lead_id, [], job_id=9), "hand_off", {"reason": "wants_person"})
+    assert person.code == "ALREADY_HANDED_OFF" and person.fixed_texts == []
+    assert env.one("select count(*) as n from lead_reviews where lead_id=%s and details->>'reason'"
+                   "='wants_person'", lead_id)["n"] == 0
     # A case change, then on the next reply both its report and the hand-off are repeats.
     tools = env.live(lead_id, [], job_id=3)
     assert call_tool(tools, "report_outcome", {"status": "case_change", "notes": "shoulder"}).code \
@@ -1185,3 +1195,31 @@ def test_live_card_is_not_sent_twice_and_books_with_the_patients_double_checked_
     assert "differs from our records" in booked.summary
     assert env.one("select patient_dob from appointments where lead_id=%s",
                    lead_id)["patient_dob"] == date(1985, 5, 5)
+
+
+# --- round-6 check (owner, 2026-11-29): wants_person after a case change or a failed booking ------
+
+def test_live_wants_person_after_a_case_change_opens_no_second_card(env):
+    """P1: the case change card (case_change_asked) sent our front desk text; "Can I talk to the
+    front desk?" on the next reply opened a wants_person card and sent the text again."""
+    lead_id = env.lead()
+    tools = env.live(lead_id, [], job_id=1)
+    assert call_tool(tools, "report_outcome",
+                     {"status": "case_change", "notes": "shoulder"}).code == "REPORTED"
+    assert call_tool(tools, "hand_off", {"reason": "different_case"}).fixed_texts
+    person = call_tool(env.live(lead_id, [], job_id=2), "hand_off", {"reason": "wants_person"})
+    assert person.code == "ALREADY_HANDED_OFF" and person.fixed_texts == []
+    assert env.one("select count(*) as n from lead_reviews where lead_id=%s and details->>'reason'"
+                   "='wants_person'", lead_id)["n"] == 0
+
+
+def test_live_wants_person_after_a_booking_the_front_desk_finishes_opens_no_card(env):
+    """P8: an unclear booking (booking_unclear card, the booking_problem front desk text went)."""
+    from rpt_agent.services import slot_booking
+
+    lead_id = env.lead()
+    slot_booking.flag_booking_error(lead_id)
+    person = call_tool(env.live(lead_id, [], job_id=2), "hand_off", {"reason": "wants_person"})
+    assert person.code == "ALREADY_HANDED_OFF" and person.fixed_texts == []
+    assert env.one("select count(*) as n from lead_reviews where lead_id=%s and code=%s",
+                   lead_id, "sms_front_desk")["n"] == 0

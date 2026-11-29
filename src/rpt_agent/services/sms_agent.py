@@ -52,6 +52,7 @@ from .front_desk import front_desk_open as clinic_front_desk_open
 from .lead_review import SMS_FRONT_DESK_REASONS
 from .sms_agent_context import MEDIA_ONLY, LeadView, Turn, context_block, history_items, load_live
 from .sms_agent_tools import (
+    BOOKING_FRONT_DESK,
     EMERGENCY_REPEAT_WINDOW,
     FINAL_STATUSES,
     FRONT_DESK_CODES,
@@ -257,6 +258,26 @@ def without_booking_problem_lines(text: str) -> str:
     """The model's text without sentences that repeat the booking_problem text."""
     kept = [part for part in _SENTENCE.findall(text or "")
             if not (_BOOKING_PROBLEM_LINE.search(part.lower()) or promises_front_desk(part))]
+    return "".join(kept).strip()
+
+
+# Owner, 2026-11-29: after the English-only text the model often opened with its own copy of it
+# ("I can help in English by text.") before answering (round 5 check: 3 of 4 runs).
+_ENGLISH_ONLY_LINE = re.compile(r"\b(?:only\s+)?(?:help|text|chat|reply|talk)\w*\s+(?:you\s+)?"
+                                r"(?:only\s+)?in english\b|\bonly\s+(?:in\s+)?english\b")
+
+
+def english_only_sent(actions: list[AgentAction]) -> bool:
+    """This reply already carries our English-only text (an other_language hand-off)."""
+    return any(action.reason == "other_language"
+               and (action.result_code or "").startswith(("HANDED_OFF", "ALREADY_HANDED_OFF"))
+               for action in actions)
+
+
+def without_english_only_lines(text: str) -> str:
+    """The model's text without sentences that repeat the English-only text."""
+    kept = [part for part in _SENTENCE.findall(text or "")
+            if not _ENGLISH_ONLY_LINE.search(part.lower())]
     return "".join(kept).strip()
 
 
@@ -896,6 +917,8 @@ def run_agent(*, lead: LeadView, history: list[Turn], tools: AgentTools, now: da
                 answer = ""
             if booking_problem_sent(actions):
                 answer = without_booking_problem_lines(answer)
+            if english_only_sent(actions):
+                answer = without_english_only_lines(answer)
             verdict = _check_answer(answer, lead=lead, history=history, actions=actions,
                                     fixed=bool(sent_first or sent_last),
                                     today=_clinic_today(now, visit_zone),
@@ -1072,7 +1095,10 @@ def filled_from(text: str, body: str) -> bool:
 
 # Side panel codes -> what the repeat checks count as done (SandboxTools.earlier).
 _DONE_AFTER = {"HANDED_OFF": "hand_off:front_desk", "HANDED_OFF_PAUSED": "hand_off:paused",
-               "REPORTED_CASE_CHANGE": "case_change"}
+               "REPORTED_CASE_CHANGE": "case_change",
+               # A booking the front desk finishes sent our front desk text (round-6 check): only a
+               # later wants_person reads it (sms_agent_tools.ANY_HAND_OFF).
+               **dict.fromkeys(("FOLLOW_UP", "UNCONFIRMED", "PATIENT_EXISTS"), BOOKING_FRONT_DESK)}
 _HAND_OFF_CODES = {"HANDED_OFF", "HANDED_OFF_PAUSED", "ALREADY_HANDED_OFF"}
 # The fixed texts hand_off sends (sms_agent_tools._hand_off_text).
 _HAND_OFF_KEYS = ("front_desk", "english_only", "cancel_visit", "booking_problem", "insurance")

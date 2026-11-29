@@ -1110,8 +1110,11 @@ def test_earlier_front_desk_text_with_codes_counts_only_its_own_reason():
     tools = SandboxTools(WorkflowTrace("t", "t"), lead=sms_agent.sandbox_lead(SandboxSetup()),
                          history=history, practice_id=1, now_local=None, earlier=state.done)
     assert not tools._hand_off_repeat("cancel_visit")
-    assert not tools._hand_off_repeat("wants_person")
+    assert not tools._hand_off_repeat("unknown_question")
     assert tools._hand_off_repeat("insurance")
+    # Round-5 check k10 (owner 2026-11-29): the front desk already calls back, so "can I talk to
+    # the front desk?" after any hand-off is no new card.
+    assert tools._hand_off_repeat("wants_person")
     # The cancel text is a hand-off text too (a chat without codes).
     cancel = [Turn("elliot", texts.render(None, "cancel_visit"), None)]
     assert sms_agent.earlier_in_chat(cancel, None, hand_off_bodies=bodies).done == {
@@ -1444,3 +1447,20 @@ def test_context_says_when_only_a_last_name_is_on_file():
     client = FakeClient(text("Hi"))
     run(client)
     assert "Name on file: Sam Test\n" in client.responses.requests[0]["input"][1]["content"]
+
+
+def test_an_answer_after_the_english_only_text_drops_its_own_copy_of_it():
+    """Round 5 check (2026-11-29): after our English-only text the model opened with "I can help in
+    English by text." in 3 of 4 runs; only that sentence goes, the times stay."""
+    answer = ("I can help in English by text. Nothing Tue Dec 1 morning, but I have:\n"
+              "Tue Dec 1, 5:45 PM with Alan\nWhich one works for you?")
+    cleaned = sms_agent.without_english_only_lines(answer)
+    assert cleaned.startswith("Nothing Tue Dec 1 morning") and "5:45 PM with Alan" in cleaned
+    for line in ("Sorry, I only text in English.", "I can only help you in English.",
+                 "I can chat in English only."):
+        assert sms_agent.without_english_only_lines(line + " Our address is 1 Main St.") == (
+            "Our address is 1 Main St.")
+    assert sms_agent.english_only_sent([sms_agent.AgentAction(
+        "hand_off", "", "HANDED_OFF", reason="other_language")])
+    assert not sms_agent.english_only_sent([sms_agent.AgentAction(
+        "hand_off", "", "HANDED_OFF", reason="insurance")])

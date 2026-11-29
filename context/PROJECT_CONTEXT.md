@@ -3199,3 +3199,12 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
   the last bookable day before the nearest times from today; earlier times only with "on or after the day asked
   ... Say so". Default off: voice unchanged. Tests: `test_sms_anything_else.py`.
 
+### 2026-11-29 — Elliot by text: "can I talk to the front desk?" after a hand-off opens no second card (owner; demo, built, not deployed)
+
+- `sms_agent_tools._hand_off_repeat`: `wants_person` after any front-desk hand-off (same reply, or an open non-emergency
+  `sms_front_desk` card within 24 h; test chat: any earlier hand-off) = ALREADY_HANDED_OFF with the phone line.
+  Other reasons unchanged; booking_problem after insurance still opens its own card. Tests: `test_sms_agent_tools.py`,
+  `test_sms_agent.py`, `test_sms_agent_integration.py` (local Postgres 17).
+- Round-6 check: `ANY_HAND_OFF` also counts an open case change card and an open booking card the front desk finishes
+  (`ANY_HAND_OFF_CODES`), and a failed booking's front desk text in the same reply (`BOOKING_FRONT_DESK`); the test chat
+  counts REPORTED_CASE_CHANGE and FOLLOW_UP / UNCONFIRMED / PATIENT_EXISTS the same way. booking_problem unchanged.

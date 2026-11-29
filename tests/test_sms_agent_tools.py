@@ -418,8 +418,11 @@ def test_sandbox_hand_off_reason_is_compared_like_live():
         return made
     insurance = call_tool(tools({"hand_off:insurance"}), "hand_off", {"reason": "insurance"})
     assert insurance.code == "ALREADY_HANDED_OFF" and insurance.reason == "insurance"
+    other = call_tool(tools({"hand_off:insurance"}), "hand_off", {"reason": "other_language"})
+    assert other.code == "HANDED_OFF" and other.reason == "other_language"
+    # k10 (owner 2026-11-29): wants_person after any hand-off is the same front desk call back.
     person = call_tool(tools({"hand_off:insurance"}), "hand_off", {"reason": "wants_person"})
-    assert person.code == "HANDED_OFF" and person.reason == "wants_person"
+    assert person.code == "ALREADY_HANDED_OFF" and not person.fixed_texts
     assert call_tool(tools({"hand_off:front_desk"}), "hand_off",
                      {"reason": "wants_person"}).code == "ALREADY_HANDED_OFF"
 
@@ -527,9 +530,9 @@ def test_live_repeats_open_no_card_and_send_no_text(monkeypatch):
     assert call_tool(tools, "flag_emergency", {}).code == "ALREADY_SENT"
     assert opened == [] and reported == []
     # Another reason is a new card, with its text.
-    assert call_tool(tools, "hand_off", {"reason": "wants_person"}).fixed_texts == [
-        "TEXT:wants_person"]
-    assert opened == ["wants_person"]
+    assert call_tool(tools, "hand_off", {"reason": "unknown_question"}).fixed_texts == [
+        "TEXT:unknown_question"]
+    assert opened == ["unknown_question"]
     # Each look-up once per reply.
     assert len(looked) == len(set(looked))
 
@@ -560,11 +563,11 @@ def test_live_look_back_reads_lead_reviews_without_this_jobs_own_cards(monkeypat
     assert tools._earlier("case_change")
     (sql, hand), (_, emergency), (_, case) = seen
     assert "lead_reviews" in sql and "details->>'conversation'" in sql
-    assert hand == ("lead-1", "sms_front_desk", "insurance", "insurance", "sms:lead-1:7",
-                    timedelta(hours=24), True)
+    assert hand == ("lead-1", ["sms_front_desk"], "insurance", "insurance", None, None,
+                    "sms:lead-1:7", timedelta(hours=24), True)
     # An emergency counts for an hour only, open or not.
-    assert emergency[2] == "emergency" and emergency[5:] == (timedelta(hours=1), False)
-    assert case[1] == "case_change_asked" and case[2] is None
+    assert emergency[2] == "emergency" and emergency[7:] == (timedelta(hours=1), False)
+    assert case[1] == ["case_change_asked"] and case[2] is None
 
 
 # --- service and therapist names (gpt-5.5 eval, 2026-11-02) ---------------------------------------
@@ -1164,3 +1167,134 @@ def test_emergency_text_by_kind(kind, text):
     tools = SandboxTools(WorkflowTrace("test", "test"), lead=lead(), history=ANSWERED,
                          practice_id=1, now_local=None)
     assert call_tool(tools, "flag_emergency", {"kind": kind}).fixed_texts == [text]
+
+
+# --- round-5 check k10 (owner, 2026-11-29) --------------------------------------------------------
+
+def test_live_wants_person_after_an_earlier_hand_off_opens_no_second_card(monkeypatch):
+    """After an insurance hand-off, "Can I talk to the front desk?" opened a second card and sent
+    the front desk text again. Any open front-desk card (not an emergency) already has them calling
+    back: ALREADY_HANDED_OFF with the phone line. Other reasons still act."""
+    from contextlib import contextmanager
+
+    from rpt_agent.services import sms_agent_tools
+
+    @contextmanager
+    def fake_transaction():
+        yield object()
+
+    opened: list[str] = []
+    monkeypatch.setattr(sms_agent_tools, "transaction", fake_transaction)
+    monkeypatch.setattr(sms_agent_tools, "open_front_desk_card",
+                        lambda conn, lead_id, reason, notes, conversation: opened.append(reason))
+    tools = LiveTools(WorkflowTrace("test", "test"), lead_id="lead-1", job_id=2, lead=lead(),
+                      history=ANSWERED, front_desk_phone="(949) 555-0100")
+    tools._hand_off_text = lambda reason: f"TEXT:{reason}"
+    tools._look_back = lambda key: key == sms_agent_tools.ANY_HAND_OFF
+    person = call_tool(tools, "hand_off", {"reason": "wants_person"})
+    assert person.code == "ALREADY_HANDED_OFF" and not person.fixed_texts
+    assert "(949) 555-0100" in person.output and opened == []
+    for reason in ("cancel_visit", "different_case", "booking_problem"):
+        assert call_tool(tools, "hand_off", {"reason": reason}).fixed_texts == [f"TEXT:{reason}"]
+    assert opened == ["cancel_visit", "different_case", "booking_problem"]
+
+
+def test_live_wants_person_after_a_hand_off_in_the_same_reply_is_one_card(monkeypatch):
+    from contextlib import contextmanager
+
+    from rpt_agent.services import sms_agent_tools
+
+    @contextmanager
+    def fake_transaction():
+        yield object()
+
+    opened: list[str] = []
+    monkeypatch.setattr(sms_agent_tools, "transaction", fake_transaction)
+    monkeypatch.setattr(sms_agent_tools, "open_front_desk_card",
+                        lambda conn, lead_id, reason, notes, conversation: opened.append(reason))
+    tools = LiveTools(WorkflowTrace("test", "test"), lead_id="lead-1", job_id=2, lead=lead(),
+                      history=ANSWERED)
+    tools._hand_off_text = lambda reason: f"TEXT:{reason}"
+    tools._look_back = lambda key: False
+    assert call_tool(tools, "hand_off", {"reason": "insurance"}).code == "HANDED_OFF"
+    assert call_tool(tools, "hand_off", {"reason": "wants_person"}).code == "ALREADY_HANDED_OFF"
+    assert opened == ["insurance"]
+
+
+def test_live_look_back_for_any_hand_off_skips_emergency_cards(monkeypatch):
+    from contextlib import contextmanager
+
+    from rpt_agent.services import sms_agent_tools
+
+    seen = []
+
+    class Conn:
+        def execute(self, sql, params):
+            seen.append(params)
+
+            class Rows:
+                def fetchone(self):
+                    return {"found": False}
+            return Rows()
+
+    @contextmanager
+    def conn():
+        yield Conn()
+
+    tools = LiveTools(WorkflowTrace("test", "test"), lead_id="lead-1", job_id=7, lead=lead(),
+                      history=ANSWERED)
+    monkeypatch.setattr(tools, "_conn", conn)
+    assert not tools._earlier(sms_agent_tools.ANY_HAND_OFF)
+    # Round-6 check: a case change and a booking the front desk finishes count too.
+    assert seen[0][1] == ["sms_front_desk", "case_change_asked", "booking_unclear",
+                          "booking_patient_exists", "booking_failed"]
+    assert seen[0][2:6] == (None, None, "emergency", "emergency")
+    assert seen[0][-1] is True  # open cards only
+
+
+def test_sandbox_wants_person_after_an_emergency_is_still_a_hand_off():
+    tools = SandboxTools(WorkflowTrace("t", "t"), lead=lead(), history=[], practice_id=1,
+                         now_local=None, earlier={"emergency"})
+    tools._hand_off_text = lambda reason: "TEXT"
+    assert call_tool(tools, "hand_off", {"reason": "wants_person"}).code == "HANDED_OFF"
+
+
+def test_sandbox_wants_person_after_a_case_change_or_failed_booking_is_already_handed_off():
+    """Round-6 check: live and the test chat agree after a case change (P1 / m4) and after a booking
+    the front desk finishes (P8)."""
+    from rpt_agent.services import sms_agent
+
+    for prior in ([{"kind": "report", "result_code": "REPORTED_CASE_CHANGE"}],
+                  [{"kind": "book", "result_code": "FOLLOW_UP"}],
+                  [{"kind": "book", "result_code": "PATIENT_EXISTS"}]):
+        done = sms_agent.earlier_in_chat([], prior).done
+        tools = SandboxTools(WorkflowTrace("t", "t"), lead=lead(), history=[], practice_id=1,
+                             now_local=None, earlier=done)
+        tools._hand_off_text = lambda reason: "TEXT"
+        assert call_tool(tools, "hand_off", {"reason": "wants_person"}).code == \
+            "ALREADY_HANDED_OFF", prior
+        # Only wants_person reads it: a booking_problem hand-off still acts.
+        assert call_tool(tools, "hand_off", {"reason": "insurance"}).code == "HANDED_OFF"
+
+
+def test_live_failed_booking_text_counts_as_a_hand_off_in_the_same_reply(monkeypatch):
+    """Round-6 check P8: FOLLOW_UP / UNCONFIRMED / PATIENT_EXISTS sent the booking_problem front desk
+    text, then wants_person in the same reply opened a card and sent the text again."""
+    from contextlib import contextmanager
+
+    from rpt_agent.services import sms_agent_tools
+
+    @contextmanager
+    def fake_transaction():
+        yield object()
+
+    opened: list[str] = []
+    monkeypatch.setattr(sms_agent_tools, "transaction", fake_transaction)
+    monkeypatch.setattr(sms_agent_tools, "open_front_desk_card",
+                        lambda conn, lead_id, reason, notes, conversation: opened.append(reason))
+    tools = LiveTools(WorkflowTrace("test", "test"), lead_id="lead-1", job_id=2, lead=lead(),
+                      history=ANSWERED)
+    tools._look_back = lambda key: False
+    tools.done_here.add(sms_agent_tools.BOOKING_FRONT_DESK)  # what _book_visit adds with the text
+    person = call_tool(tools, "hand_off", {"reason": "wants_person"})
+    assert person.code == "ALREADY_HANDED_OFF" and opened == []

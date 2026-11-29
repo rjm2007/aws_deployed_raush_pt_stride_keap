@@ -331,6 +331,17 @@ ALREADY_HANDED_OFF), and `earlier_in_chat` turns a known reason into `hand_off:<
 compares the reason like live (insurance then wants_person is a new hand-off). An action without a reason
 (or an unknown one) still counts by its kind.
 
+Round-5 check k10 (owner, 2026-11-29): `wants_person` after any front-desk hand-off (this reply, or an open
+`sms_front_desk` card from an earlier reply that is not an emergency; test chat: any `hand_off:*` in
+`EarlierInChat.done`) is ALREADY_HANDED_OFF with the phone line: no second card, no second text (`ANY_HAND_OFF`
+look-back). Round-6 check (same day): it also counts an open `case_change_asked` card (a case change sent the
+front desk text) and an open booking card the front desk finishes (`booking_unclear`, `booking_patient_exists`,
+`booking_failed`: `ANY_HAND_OFF_CODES`); in the same reply a FOLLOW_UP / UNCONFIRMED / PATIENT_EXISTS adds
+`BOOKING_FRONT_DESK` to `done_here`, and in the test chat those codes (and REPORTED_CASE_CHANGE) count the same
+way (`earlier_in_chat`), so live and the test chat agree. Every other reason keeps its own rule; booking_problem after insurance still opens its own card (it
+pauses booking and asks staff to finish a booking, which the insurance card does not), as do different_case,
+cancel_visit, unknown_question and other. Emergency and opt-out paths unchanged.
+
 ## Birthday step (owner, 2026-11-03)
 
 Test chat that started it (demo booking calendar pinned to 2026-07-15, test lead born 2026-11-01): "is
