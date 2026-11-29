@@ -3190,3 +3190,12 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
   it, so the rest of that day comes first. Voice never sends it. "The week after" = the week after the last one
   searched or listed.
 - Tests: `test_sms_anything_else.py`, `test_sms_agent_prompt_round2.py`.
+
+### 2026-11-29 — Elliot by text: no restated lead-in after a hand-off; fallback on or after the day asked (owner; demo, built, not deployed)
+
+- Prompt: the answer to a second question after a hand-off starts at once, never restating our text; the
+  ALREADY_HANDED_OFF phone sentence left the prompt (the tool reply already gives it).
+- `slot_booking._offer(forward_first=)` (SMS only, from `sms_agent_tools`): nothing in the range asked looks on to
+  the last bookable day before the nearest times from today; earlier times only with "on or after the day asked
+  ... Say so". Default off: voice unchanged. Tests: `test_sms_anything_else.py`.
+

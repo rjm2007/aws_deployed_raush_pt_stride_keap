@@ -153,6 +153,15 @@ def test_after_a_hand_off_our_text_is_the_reply():
     assert ("HANDED_OFF, HANDED_OFF_PAUSED: NO_REPLY (our text is the reply), except the line a rule "
             "gives (case change, stop calling, directions), times searched then, or an answer to "
             "another question they asked in the same text (address, hours, front desk open now, a "
-            "time).") in FLAT
+            "time):") in FLAT
     assert not hasattr(sms_agent, "hand_off_is_the_reply")
     assert "ALREADY_HANDED_OFF: the front desk already has this; nothing was sent. Never hand_off it again." in FLAT
+
+
+def test_an_answer_after_a_hand_off_never_restates_our_text():
+    # Owner 2026-11-29 (round 4 c02 / c05): "Our front desk can help with insurance." then the times.
+    # Round 5 check: the English-only text was restated too ("I can help in English by text.").
+    assert ('start with the answer itself, never restating our text ("Our front desk can help '
+            '...", "I can help in English by text.").') in FLAT
+    # The ALREADY_HANDED_OFF tool reply gives the phone line (ALREADY_HANDED_OFF_PHONE).
+    assert "give the phone number from the reply" not in FLAT

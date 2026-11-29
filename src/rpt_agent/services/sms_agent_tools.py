@@ -786,9 +786,12 @@ class _BaseTools:
         handed = self.hand_off(reason="booking_problem",
                                notes=f"Booking by text failed twice ({code}); please book by hand.")
         if handed.code == "ALREADY_HANDED_OFF":
+            phone = self._front_desk_phone()
             return ToolResult(f"ALREADY_HANDED_OFF: booking by text failed again ({code}) and the "
                               "front desk already has it. Ask nothing more about this booking; "
-                              "NO_REPLY or one short line.", "book",
+                              "NO_REPLY or one short line."
+                              + (ALREADY_HANDED_OFF_PHONE.format(phone=phone) if phone else ""),
+                              "book",
                               f"Booking refused again ({code}): front desk already has it",
                               action_code="ALREADY_HANDED_OFF", reason="booking_problem")
         return ToolResult(
@@ -1048,7 +1051,7 @@ class LiveTools(_BaseTools):
                 specific_date=_parse_day(specific_date, "date"), month=_parse_day(month, "month"),
                 time_of_day=time_of_day, clinician_name=name, location_name=clinic,
                 case_type_name=service, settings=self.settings, providers=self.providers,
-                same_day_first=True, after=after)
+                same_day_first=True, after=after, forward_first=True)
 
         output = search(therapist)
         if therapist and maybe_wrong_surname(output):
@@ -1305,7 +1308,7 @@ class SandboxTools(_BaseTools):
                     self.trace, conn, context, when=when,
                     specific_date=_parse_day(specific_date, "date"),
                     month=_parse_day(month, "month"), time_of_day=time_of_day,
-                    clinician_name=name, same_day_first=True, after=after)
+                    clinician_name=name, same_day_first=True, after=after, forward_first=True)
 
             # As live: the name as given first, the one clinician it can mean only after a
             # NO_SUCH_THERAPIST that names nobody elsewhere (2026-11-29).

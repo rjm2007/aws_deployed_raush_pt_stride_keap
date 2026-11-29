@@ -899,6 +899,7 @@ def find_slots(
     providers: ProviderClients | None = None,
     same_day_first: bool = False,
     after: clock_time | None = None,
+    forward_first: bool = False,
 ) -> str:
     settings = settings or get_settings()
     providers = providers or _fast_providers(settings)
@@ -921,11 +922,11 @@ def find_slots(
         stale = stale_chunks(context, needed)
         if not stale:
             return _offer(trace, conn, context, call_key, search, time_of_day, clinician_name, when,
-                          same_day_first=same_day_first)
+                          same_day_first=same_day_first, forward_first=forward_first)
     refresh_cache(trace, context, providers, stale)
     with transaction() as conn:
         return _offer(trace, conn, context, call_key, search, time_of_day, clinician_name, when,
-                      same_day_first=same_day_first)
+                      same_day_first=same_day_first, forward_first=forward_first)
 
 
 def find_slots_readonly(
@@ -940,6 +941,7 @@ def find_slots_readonly(
     month: date | None = None,
     same_day_first: bool = False,
     after: clock_time | None = None,
+    forward_first: bool = False,
 ) -> str:
     """find_slots for the SMS agent's test chat: the same search and reply on the cached openings,
     but nothing is remembered and Stride is never called (the sandbox writes nothing)."""
@@ -951,7 +953,7 @@ def find_slots_readonly(
         return search
     _only_after(context, search, when, after)
     return _offer(trace, conn, context, None, search, time_of_day, clinician_name, when,
-                  same_day_first=same_day_first)
+                  same_day_first=same_day_first, forward_first=forward_first)
 
 
 def _only_after(context: BookingContext, search: _Search, when: str,
@@ -1050,11 +1052,15 @@ def _too_far_note(asked: str, booking_end: date) -> str:
 def _offer(
     trace: WorkflowTrace, conn, context: BookingContext, call_key: str | None, search: _Search,
     time_of_day: str | None, clinician_name: str | None, when: str, *, same_day_first: bool = False,
+    forward_first: bool = False,
 ) -> str:
     """The reply to a search; `call_key` None = read-only (the SMS test chat): nothing remembered.
 
     `same_day_first` (SMS agent, client 2026-11-17): nothing at the time of day asked offers the
     other times on the day(s) asked before any later day ("Friday mornings" -> Friday afternoon).
+    `forward_first` (SMS agent, owner 2026-11-29): nothing in the range asked looks on to the last
+    bookable day before the nearest times from today, which can be earlier than the day asked
+    (c11: the week of Dec 21 got Nov 30). Off = the reply as before (voice).
     """
     start, end, pool, asked, moved = (search.start, search.end, search.pool, search.asked,
                                       search.moved)
@@ -1089,6 +1095,10 @@ def _offer(
         tries.insert(0, (start, min(end, horizon_end), None, "Same day"))
     if time_of_day and not too_far:
         tries.append((start, horizon_end, None, "Next"))
+    if forward_first and not too_far and _booking_end(context) > horizon_end:
+        tries.append((end + timedelta(days=1), _booking_end(context), time_of_day, "Next"))
+        if time_of_day:
+            tries.append((end + timedelta(days=1), _booking_end(context), None, "Next"))
     tries.append((today, horizon_end, time_of_day, "Nearest"))
     if time_of_day:
         tries.append((today, horizon_end, None, "Nearest"))
@@ -1116,6 +1126,11 @@ def _offer(
         return (
             f"NOTHING_IN_RANGE: no {where}{who} {time_of_day} openings{moved}. "
             f"Other times on the day asked: {_offer_text(later)}. {BOOK_HINT}{limits}"
+        )
+    if label == "Nearest" and forward_first:
+        return (
+            f"NOTHING_IN_RANGE: no {where}{who} openings{moved} on or after the day asked. Say "
+            f"there is nothing that day or later; the nearest openings are before it: {_offer_text(later)}. {BOOK_HINT}{limits}"
         )
     if label == "Nearest":
         return (

@@ -544,6 +544,12 @@ and every `search_slots` of that search starts after it, so the rest of that day
 when it is one of those, else `specific_date` its Monday.
 After HANDED_OFF the prompt says NO_REPLY, except the line a rule gives, times searched in that turn, or an
 answer to another question in the same text. A code drop was tried and removed (it lost those answers 10/10).
+The answer after a hand-off starts at once and never restates our text (round 4: "Our front desk can help with
+insurance." before the times).
+Nothing in the range asked (round-3 check c11: the week of Dec 21 got Nov 30): SMS passes `forward_first=True` to
+`find_slots` / `find_slots_readonly`, so the fallback looks on to the last bookable day after the range before
+the nearest times from today; only earlier times open = "no ... openings on or after the day asked. Say so; the
+nearest openings are before it: ...". Default off: voice replies are unchanged (unit test).
 Tests: `tests/test_sms_anything_else.py`, `tests/test_sms_agent_prompt_round2.py`.
 
 ### Same day at other times (client, 2026-11-17)
