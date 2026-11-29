@@ -494,8 +494,8 @@ def maybe_wrong_surname(reply: str) -> bool:
     """A NO_SUCH_THERAPIST reply whose name fits no therapist anywhere ("Alan Brooks" for Alan Rome):
     worth one more search with the clinician it can mean. A therapist by that name at another clinic
     or for another service (2026-11-29) is a real person: the reply offers them instead."""
-    return (reply.startswith("NO_SUCH_THERAPIST: no therapist named")
-            and "who see them elsewhere" not in reply)
+    return (reply.startswith(slot_booking.NO_SUCH_NAME_PREFIX)
+            and slot_booking.SEVERAL_ELSEWHERE_MARK not in reply)
 
 
 def closest_therapist(context: slot_booking.BookingContext, named: str) -> str:

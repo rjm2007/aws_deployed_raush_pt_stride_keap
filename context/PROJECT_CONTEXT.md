@@ -3159,5 +3159,5 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
 - SMS agent: `resolve_therapist(context, name, conn)` gives `confirm_visit` the same replies; `find_times` (live
   and test chat) retries the one clinician a wrong surname can mean only when the name fits nobody anywhere
   (`maybe_wrong_surname`); the test chat now searches the name as given first, like live.
-- Voice / SMS prompts not changed here. Tests: `test_therapist_elsewhere.py`, `test_therapist_gender_integration.py`.
+- SMS prompt step 1 and the SMS tool descriptions follow the new replies; the voice prompt is changed in Vapi (copy dc3d9c49, mirror `config/vapi_booking_assistant_prompt.md`). Tests: `test_therapist_elsewhere.py`, `test_therapist_gender_integration.py`.
 

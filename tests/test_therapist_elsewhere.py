@@ -5,6 +5,7 @@ Real call: a Dana Point patient (Physical Therapy Evaluation, only male therapis
 and the agent suggested Mission Viejo, which has no female therapist either. No database: the
 directory is DIRECTORY_SQL's row built by hand, the demo's data."""
 
+import contextlib
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -85,6 +86,17 @@ class Conn:
 
         return Rows()
 
+    def transaction(self):
+        return contextlib.nullcontext()
+
+
+class BrokenConn(Conn):
+    """The directory read fails (reviewer, 2026-11-29)."""
+
+    def execute(self, sql, params=None):
+        self.queries += 1
+        raise RuntimeError("directory read failed")
+
 
 # --- NO_THERAPIST_OF_GENDER ----------------------------------------------------------------------
 
@@ -130,6 +142,18 @@ def test_the_search_reads_the_directory_once_only_on_the_error_path():
                                  month=None, clinician_name="Thao", conn=conn)
     assert [c["display_name"] for c in found.pool] == ["Thao Nguyen"]
     assert conn.queries == 1
+
+
+def test_a_failed_directory_read_gives_the_plain_reply_not_an_error():
+    """The extra sentence is a nicety: a failed read must never turn the search into a tool error."""
+    conn = BrokenConn(None)
+    reply = slot_booking._search(context(), get_settings(), when="earliest", specific_date=None,
+                                 month=None, clinician_name="a female therapist", conn=conn)
+    assert reply.startswith("NO_THERAPIST_OF_GENDER") and conn.queries == 1
+    assert reply.endswith("search again without a therapist.")
+    reply = slot_booking._search(context(), get_settings(), when="earliest", specific_date=None,
+                                 month=None, clinician_name="Nora Diaz", conn=conn)
+    assert reply.startswith(slot_booking.NO_SUCH_NAME_PREFIX)
 
 
 # --- NO_SUCH_THERAPIST ---------------------------------------------------------------------------
@@ -227,3 +251,11 @@ def test_sms_retries_a_wrong_surname_only_when_the_name_fits_nobody():
     nowhere = slot_booking.no_such_therapist_message(context(), "Priya", build_directory(1, data))
     assert not sms_agent_tools.maybe_wrong_surname(nowhere)
     assert not sms_agent_tools.maybe_wrong_surname("OPENINGS: ...")
+
+
+def test_gender_words_with_a_name_still_find_the_therapist():
+    """'female Priya' for a Physical Therapy patient: say Priya doesn't see these patients
+    (breaker, 2026-11-29), not 'no therapist named female Priya'."""
+    for spoken in ("female Priya", "a woman, Priya Desai"):
+        reply = slot_booking.no_such_therapist_message(context(), spoken, directory())
+        assert reply.startswith("NO_SUCH_THERAPIST: Priya Desai doesn't see"), reply

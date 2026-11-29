@@ -24,6 +24,7 @@ before booking_tool_deadline_seconds.
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -68,6 +69,8 @@ OFFER_MEMORY = timedelta(minutes=60)
 # 1d, owner 2026-11-02), so offers made by text are kept for a day. Conversation keys "sms:<lead_id>".
 SMS_CONVERSATION_PREFIX = "sms:"
 SMS_OFFER_MEMORY = timedelta(hours=24)
+
+logger = logging.getLogger(__name__)
 
 
 def offer_memory(call_key: str) -> timedelta:
@@ -363,6 +366,11 @@ def no_gender_message(context: BookingContext, gender: str,
             "offer: any therapist here or the front desk.")
 
 
+# Read by sms_agent_tools.maybe_wrong_surname: keep the wording in one place.
+NO_SUCH_NAME_PREFIX = "NO_SUCH_THERAPIST: no therapist named"
+SEVERAL_ELSEWHERE_MARK = "who see them elsewhere"
+
+
 def no_such_therapist_message(context: BookingContext, name: str,
                               directory: Directory | None = None) -> str:
     """No therapist by that name sees this service at this clinic. With the clinic directory the
@@ -370,7 +378,7 @@ def no_such_therapist_message(context: BookingContext, name: str,
     they don't see this service anywhere, or nobody has that name (the reply as before)."""
     here = ", ".join(c["display_name"] for c in context.clinicians)
     service, clinic_name = context.case_type["name"], context.location["name"]
-    plain = (f"NO_SUCH_THERAPIST: no therapist named {name} sees {service} patients at "
+    plain = (f"{NO_SUCH_NAME_PREFIX} {name} sees {service} patients at "
              f"{clinic_name}. Therapists there: {here}. Ask if one of them is fine, or offer the "
              "earliest time with any therapist.")
     if directory is None or not _name_tokens(name):
@@ -378,9 +386,14 @@ def no_such_therapist_message(context: BookingContext, name: str,
     # Each therapist the words name (match_clinicians' rule) -> the other clinics where they see
     # this service.
     named: dict[int, tuple[str, list[str]]] = {}
+    # "female Priya" / "a woman, Priya Desai": the gender words keep the name from matching, so
+    # look again with the name words only (breaker, 2026-11-29).
+    core = " ".join(t for t in _name_tokens(name) if t not in GENDER_WORDS and t not in GENDER_FILLER)
+    spoken = name if any(_names_match(t.name, name) for c in directory.clinics
+                         for t in c.therapists) or not core else core
     for clinic in directory.clinics:
         for therapist in clinic.therapists:
-            if _names_match(therapist.name, name):
+            if _names_match(therapist.name, spoken):
                 clinics = named.setdefault(therapist.id, (therapist.name, []))[1]
                 if clinic.id != context.location["id"] and service in therapist.services:
                     clinics.append(clinic.name)
@@ -393,7 +406,7 @@ def no_such_therapist_message(context: BookingContext, name: str,
     if elsewhere:
         listed = "; ".join(f"{person} at {_and(clinics)}" for person, clinics in elsewhere)
         return (f"NO_SUCH_THERAPIST: no therapist named {name} sees {service} patients at "
-                f"{clinic_name}. Therapists named {name} who see them elsewhere: {listed}. "
+                f"{clinic_name}. Therapists named {name} {SEVERAL_ELSEWHERE_MARK}: {listed}. "
                 f"Therapists at {clinic_name}: {here}. Ask which one they mean, then offer: that "
                 "clinic with that therapist, a therapist here, or the front desk.")
     if named:
@@ -410,7 +423,13 @@ def therapist_directory(conn, context: BookingContext) -> Directory | None:
     practice_id = context.lead.get("practice_id")
     if conn is None or practice_id is None:
         return None
-    return load_directory(conn, practice_id)
+    try:
+        # A savepoint, so a failed read leaves the caller's transaction usable.
+        with conn.transaction():
+            return load_directory(conn, practice_id)
+    except Exception:  # the extra sentence is a nicety: fall back to the plain reply
+        logger.exception("therapist_directory_failed")
+        return None
 
 
 def _elsewhere(context: BookingContext, directory: Directory, keep) -> list[tuple[Any, list[str]]]:
