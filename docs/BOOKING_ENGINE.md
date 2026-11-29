@@ -52,6 +52,16 @@ otherwise the default case type is used.
 - Reply starts with a code the prompt can branch on: `OPENINGS`, `NOTHING_IN_RANGE`,
   `NO_SUCH_THERAPIST`, `NO_THERAPIST_OF_GENDER`, `NO_OPENINGS_FOR_THERAPIST`, `NO_OPENINGS`, `UNKNOWN_LOCATION`,
   `WHICH_SERVICE`, `PAST_DATE`, `BAD_*`. A therapist name of "female" / "male" searches that gender (2026-11-27).
+- A therapist or gender not at the patient's clinic (owner, 2026-11-29; one clinic directory query, only then):
+  - `NO_THERAPIST_OF_GENDER: no female therapist sees <service> patients at <clinic>. Therapists there: ...`
+    then `A female therapist sees <service> patients at: <Clinic> (<Name>), ...` or `No clinic has a female
+    therapist for <service>.`, then `Tell the caller, then offer: any therapist here, <clinics>, or the front desk.`
+  - `NO_SUCH_THERAPIST: <Name> doesn't see <service> patients at <clinic>; they see them at <Clinic2>.
+    Therapists at <clinic>: ... Offer: <Clinic2> with <Name>, a therapist here, or the front desk.` (several
+    people by that name elsewhere: `Therapists named <X> who see them elsewhere: <Name> at <Clinic>; ...`)
+  - `NO_SUCH_THERAPIST: <Name> doesn't see <service> patients. Therapists here: ... Ask if one of them is fine,
+    or offer the front desk.` (a therapist who doesn't see this service anywhere)
+  - `NO_SUCH_THERAPIST: no therapist named <X> sees ...` (nobody by that name, as before).
 - A day (or month) past the cache (`BOOKING_CACHE_DAYS` from the booking calendar's today, so 90 days; 31 before
   2026-10-23; with `BOOKING_TODAY_OVERRIDE` the asked day is first moved onto the pinned calendar) answers
   `NOTHING_IN_RANGE: <day> is too far ahead to book yet; we can only book up to <last day>. ...` with the

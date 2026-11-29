@@ -3141,3 +3141,23 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
 - Restart after AI Gave Up -> New Evaluation Booked again (Keap admin, call of 2026-11-16: treat as brand new), E-71.
 - Tests: `test_keap_desired.py` (booked / fell through / before go-live), chain `test_a_booked_patient_marked_do_not_contact...`,
   `test_do_not_contact_on_a_cancelled_visit...`, `test_a_restart_after_ai_gave_up...`.
+
+### 2026-11-29 — Therapist or gender not at the patient's clinic: name where they are (owner; demo, built, not deployed)
+
+- Real call: a Dana Point patient (Physical Therapy Evaluation, only male therapists) asked for a woman; the
+  agent then suggested Mission Viejo, which has none either. Owner's rule: offer the clinic(s) where that
+  therapist / gender does see this service, the front desk, or the therapists here; if no clinic has one, say so.
+- `NO_THERAPIST_OF_GENDER` (`slot_booking.no_gender_message`) adds "A female therapist sees <service> patients
+  at: <Clinic> (<Name>), ..." or "No clinic has a female therapist for <service>.", then "Tell the caller, then
+  offer: any therapist here, <clinics>, or the front desk."
+- `NO_SUCH_THERAPIST` (`no_such_therapist_message`): the name (match_clinicians' every-word rule) is a therapist
+  who sees this service at another clinic -> "<Name> doesn't see <service> patients at <clinic>; they see them
+  at <Clinic2>. ... Offer: <Clinic2> with <Name>, a therapist here, or the front desk."; a therapist who doesn't
+  see it anywhere -> "<Name> doesn't see <service> patients. Therapists here: ..."; nobody -> as before.
+- One extra query (`clinic_directory.load_directory` via `slot_booking.therapist_directory`), only on these two
+  error paths; active clinics and assignments only. Without a connection the replies are as before.
+- SMS agent: `resolve_therapist(context, name, conn)` gives `confirm_visit` the same replies; `find_times` (live
+  and test chat) retries the one clinician a wrong surname can mean only when the name fits nobody anywhere
+  (`maybe_wrong_surname`); the test chat now searches the name as given first, like live.
+- Voice / SMS prompts not changed here. Tests: `test_therapist_elsewhere.py`, `test_therapist_gender_integration.py`.
+

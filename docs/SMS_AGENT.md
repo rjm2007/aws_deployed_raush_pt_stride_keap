@@ -287,7 +287,9 @@ Therapist names (2026-11-02, "Alan Rome" for Alan Brooks): `confirm_visit` resol
 clinicians at that clinic for that service (`resolve_therapist`): a name that matches as given is kept;
 else one of its words must fit exactly one clinician (that one is used), none -> `NO_SUCH_THERAPIST`,
 several -> `WHICH_THERAPIST`. The card prints the slot's real name. `find_times` retries a
-NO_SUCH_THERAPIST search once with the one clinician the name can mean (`closest_therapist`). The
+NO_SUCH_THERAPIST search once with the one clinician the name can mean (`closest_therapist`), only when the
+name fits nobody anywhere (`maybe_wrong_surname`, 2026-11-29: a therapist at another clinic is offered there,
+see `docs/BOOKING_ENGINE.md`). The
 booking guard accepts a model therapist that shares a word with the card's (`same_therapist`); the
 booking always uses the card's therapist.
 

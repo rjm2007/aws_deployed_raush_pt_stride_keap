@@ -460,19 +460,23 @@ def same_therapist(on_card: str, named: str) -> bool:
     return any(slot_booking.match_clinicians(one, word) for word in str(named or "").split())
 
 
-def resolve_therapist(context: slot_booking.BookingContext, named: str | None) -> str | None:
+def resolve_therapist(context: slot_booking.BookingContext, named: str | None,
+                      conn=None) -> str | None:
     """The clinician the model means, by their real name (None = any therapist).
 
     A name that matches as given is kept (slot_booking matches it). Otherwise one of its words must
     fit exactly one clinician at that clinic for that service ("Alan Rome" -> "Alan Brooks");
-    none or several is a ValueError the model reads, never a guess."""
+    none or several is a ValueError the model reads, never a guess. With `conn` the no-such-therapist
+    and no-gender replies also name the other clinics where they (or that gender) see this service
+    (one directory query, only then)."""
     if not named or not str(named).strip():
         return None
     clinicians = context.clinicians
     if slot_booking.match_clinicians(clinicians, named):
         return named
     if gender := slot_booking.wanted_gender(named):
-        raise ValueError(slot_booking.no_gender_message(context, gender))
+        raise ValueError(slot_booking.no_gender_message(
+            context, gender, slot_booking.therapist_directory(conn, context)))
     fits = {clinician["display_name"]
             for word in str(named).split() if not slot_booking.wanted_gender(word)
             for clinician in slot_booking.match_clinicians(clinicians, word)}
@@ -481,10 +485,17 @@ def resolve_therapist(context: slot_booking.BookingContext, named: str | None) -
     if fits:
         raise ValueError(f"WHICH_THERAPIST: {named} could be {', '.join(sorted(fits))}. Ask the "
                          "patient which one.")
-    names = ", ".join(clinician["display_name"] for clinician in clinicians)
-    raise ValueError(
-        f"NO_SUCH_THERAPIST: no therapist named {named} sees {context.case_type['name']} patients "
-        f"at {context.location['name']}. Therapists there: {names}.")
+    # The same reply as the search's: another clinic where they (or that gender) do see it.
+    raise ValueError(slot_booking.no_such_therapist_message(
+        context, named, slot_booking.therapist_directory(conn, context)))
+
+
+def maybe_wrong_surname(reply: str) -> bool:
+    """A NO_SUCH_THERAPIST reply whose name fits no therapist anywhere ("Alan Brooks" for Alan Rome):
+    worth one more search with the clinician it can mean. A therapist by that name at another clinic
+    or for another service (2026-11-29) is a real person: the reply offers them instead."""
+    return (reply.startswith("NO_SUCH_THERAPIST: no therapist named")
+            and "who see them elsewhere" not in reply)
 
 
 def closest_therapist(context: slot_booking.BookingContext, named: str) -> str:
@@ -786,7 +797,7 @@ class _BaseTools:
             context = self._service_context(conn, clinic, service)
             # "Alan Rome" for Alan Brooks (gpt-5.5 eval): the one clinician it can mean, or a
             # question back; the card prints the real name from the slot.
-            therapist = resolve_therapist(context, therapist)
+            therapist = resolve_therapist(context, therapist, conn)
             slot = slot_booking.open_slot(conn, context, self._offer_key() or "sandbox",
                                           wanted_day, wanted_time, therapist)
             shown = context.case_type["name"]
@@ -1001,7 +1012,7 @@ class LiveTools(_BaseTools):
                 same_day_first=True)
 
         output = search(therapist)
-        if therapist and output.startswith("NO_SUCH_THERAPIST"):
+        if therapist and maybe_wrong_surname(output):
             # A wrong surname: search again with the one clinician it can mean, if only one.
             with self._conn() as conn:
                 better = closest_therapist(self._context(conn, clinic, service), therapist)
@@ -1248,12 +1259,21 @@ class SandboxTools(_BaseTools):
                     clinic: str | None = None, service: str | None = None) -> ToolResult:
         with self._conn() as conn:
             context = self._service_context(conn, clinic, service)
-            if therapist:
-                therapist = closest_therapist(context, therapist)
-            output = slot_booking.find_slots_readonly(
-                self.trace, conn, context, when=when,
-                specific_date=_parse_day(specific_date, "date"), month=_parse_day(month, "month"),
-                time_of_day=time_of_day, clinician_name=therapist, same_day_first=True)
+
+            def search(name: str | None) -> str:
+                return slot_booking.find_slots_readonly(
+                    self.trace, conn, context, when=when,
+                    specific_date=_parse_day(specific_date, "date"),
+                    month=_parse_day(month, "month"), time_of_day=time_of_day,
+                    clinician_name=name, same_day_first=True)
+
+            # As live: the name as given first, the one clinician it can mean only after a
+            # NO_SUCH_THERAPIST that names nobody elsewhere (2026-11-29).
+            output = search(therapist)
+            if therapist and maybe_wrong_surname(output):
+                better = closest_therapist(context, therapist)
+                if better != therapist:
+                    output = search(better)
         return ToolResult(output, "find_times", f"Looked for times ({when}) in the real cache")
 
     def list_therapists(self, *, clinic: str | None = None) -> ToolResult:

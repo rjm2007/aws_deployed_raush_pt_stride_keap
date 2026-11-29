@@ -46,7 +46,7 @@ from .availability_sync import (
     sync_target,
     sync_targets,
 )
-from .clinic_directory import not_offered_sentence
+from .clinic_directory import Directory, load_directory, not_offered_sentence
 from .lead_review import demo_code_for_reason
 from .lead_status import mark_booked
 from .review import flag_lead_for_review
@@ -341,14 +341,106 @@ def gender_request(clinicians: list[dict[str, Any]], name: str | None) -> str | 
     return gender
 
 
-def no_gender_message(context: BookingContext, gender: str) -> str:
-    """No therapist of that gender sees this service at this clinic."""
+def no_gender_message(context: BookingContext, gender: str,
+                      directory: Directory | None = None) -> str:
+    """No therapist of that gender sees this service at this clinic. With the clinic directory it
+    also says where one does, or that no clinic has one (owner, 2026-11-29: a Dana Point patient
+    asking for a woman was sent to Mission Viejo, which has none either)."""
     names = ", ".join(_described(c) for c in context.clinicians)
-    return (
-        f"NO_THERAPIST_OF_GENDER: no {gender} therapist sees {context.case_type['name']} patients "
-        f"at {context.location['name']}. Therapists there: {names}. Tell the caller, then ask if any "
-        "therapist is fine and search again without a therapist."
-    )
+    service = context.case_type["name"]
+    reply = (f"NO_THERAPIST_OF_GENDER: no {gender} therapist sees {service} patients at "
+             f"{context.location['name']}. Therapists there: {names}.")
+    if directory is None:
+        return (f"{reply} Tell the caller, then ask if any therapist is fine and search again "
+                "without a therapist.")
+    places = _elsewhere(context, directory, lambda therapist: therapist.gender == gender)
+    if places:
+        listed = ", ".join(f"{clinic.name} ({_and(people)})" for clinic, people in places)
+        others = _or([clinic.name for clinic, _ in places])
+        return (f"{reply} A {gender} therapist sees {service} patients at: {listed}. Tell the "
+                f"caller, then offer: any therapist here, {others}, or the front desk.")
+    return (f"{reply} No clinic has a {gender} therapist for {service}. Tell the caller, then "
+            "offer: any therapist here or the front desk.")
+
+
+def no_such_therapist_message(context: BookingContext, name: str,
+                              directory: Directory | None = None) -> str:
+    """No therapist by that name sees this service at this clinic. With the clinic directory the
+    reply says what is true (owner, 2026-11-29): they see this service at another clinic (offer it),
+    they don't see this service anywhere, or nobody has that name (the reply as before)."""
+    here = ", ".join(c["display_name"] for c in context.clinicians)
+    service, clinic_name = context.case_type["name"], context.location["name"]
+    plain = (f"NO_SUCH_THERAPIST: no therapist named {name} sees {service} patients at "
+             f"{clinic_name}. Therapists there: {here}. Ask if one of them is fine, or offer the "
+             "earliest time with any therapist.")
+    if directory is None or not _name_tokens(name):
+        return plain
+    # Each therapist the words name (match_clinicians' rule) -> the other clinics where they see
+    # this service.
+    named: dict[int, tuple[str, list[str]]] = {}
+    for clinic in directory.clinics:
+        for therapist in clinic.therapists:
+            if _names_match(therapist.name, name):
+                clinics = named.setdefault(therapist.id, (therapist.name, []))[1]
+                if clinic.id != context.location["id"] and service in therapist.services:
+                    clinics.append(clinic.name)
+    elsewhere = [(person, clinics) for person, clinics in named.values() if clinics]
+    if len(elsewhere) == 1:
+        person, clinics = elsewhere[0]
+        return (f"NO_SUCH_THERAPIST: {person} doesn't see {service} patients at {clinic_name}; "
+                f"they see them at {_and(clinics)}. Therapists at {clinic_name}: {here}. Offer: "
+                f"{_or(clinics)} with {person}, a therapist here, or the front desk.")
+    if elsewhere:
+        listed = "; ".join(f"{person} at {_and(clinics)}" for person, clinics in elsewhere)
+        return (f"NO_SUCH_THERAPIST: no therapist named {name} sees {service} patients at "
+                f"{clinic_name}. Therapists named {name} who see them elsewhere: {listed}. "
+                f"Therapists at {clinic_name}: {here}. Ask which one they mean, then offer: that "
+                "clinic with that therapist, a therapist here, or the front desk.")
+    if named:
+        people = [person for person, _ in named.values()]
+        verb = "doesn't" if len(people) == 1 else "don't"
+        return (f"NO_SUCH_THERAPIST: {_and(people)} {verb} see {service} patients. Therapists "
+                f"here: {here}. Ask if one of them is fine, or offer the front desk.")
+    return plain
+
+
+def therapist_directory(conn, context: BookingContext) -> Directory | None:
+    """The clinic directory for the NO_SUCH_THERAPIST / NO_THERAPIST_OF_GENDER replies: one query,
+    run only on those error paths (None without a connection or practice)."""
+    practice_id = context.lead.get("practice_id")
+    if conn is None or practice_id is None:
+        return None
+    return load_directory(conn, practice_id)
+
+
+def _elsewhere(context: BookingContext, directory: Directory, keep) -> list[tuple[Any, list[str]]]:
+    """Other active clinics where a therapist `keep` accepts sees this patient's service, with their
+    names, in the directory's clinic order."""
+    service = directory.service_by_id(context.case_type["id"])
+    if service is None:
+        return []
+    places = []
+    for clinic in directory.clinics:
+        if clinic.id == context.location["id"]:
+            continue
+        people = [t.name for t in clinic.therapists_for(service) if keep(t)]
+        if people:
+            places.append((clinic, people))
+    return places
+
+
+def _and(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _or(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
+
+
+def _names_match(display_name: str, name: str) -> bool:
+    """Every word the caller said is in the therapist's name ('Dr. Nguyen', 'Thao')."""
+    wanted = _name_tokens(name)
+    return bool(wanted) and all(token in _name_tokens(display_name) for token in wanted)
 
 
 def _described(clinician: dict[str, Any]) -> str:
@@ -362,10 +454,7 @@ def match_clinicians(clinicians: list[dict[str, Any]], name: str) -> list[dict[s
     wanted = _name_tokens(name)
     if not wanted:
         return []
-    named = [
-        clinician for clinician in clinicians
-        if all(token in _name_tokens(clinician["display_name"]) for token in wanted)
-    ]
+    named = [clinician for clinician in clinicians if _names_match(clinician["display_name"], name)]
     # A real name wins ("Guy Smith" is a person); only then the words as a gender.
     gender = None if named else wanted_gender(name)
     if gender:
@@ -705,7 +794,7 @@ def find_slots(
         context = load_context(conn, lead_id, location_name=location_name,
                                case_type_name=case_type_name, settings=settings)
         search = _search(context, settings, when=when, specific_date=specific_date, month=month,
-                         clinician_name=clinician_name)
+                         clinician_name=clinician_name, conn=conn)
         if isinstance(search, str):
             return search
         # A default search reads only the first chunk, as before; a later date or month also
@@ -739,7 +828,7 @@ def find_slots_readonly(
     if time_of_day and time_of_day not in TIME_OF_DAY:
         raise ValueError("BAD_TIME_OF_DAY: time_of_day must be morning, afternoon or evening.")
     search = _search(context, context.settings, when=when, specific_date=specific_date,
-                     month=month, clinician_name=clinician_name)
+                     month=month, clinician_name=clinician_name, conn=conn)
     if isinstance(search, str):
         return search
     return _offer(trace, conn, context, None, search, time_of_day, clinician_name, when,
@@ -757,8 +846,10 @@ class _Search:
 
 def _search(context: BookingContext, settings: Settings, *, when: str,
             specific_date: date | None, month: date | None,
-            clinician_name: str | None) -> _Search | str:
-    """The days and clinicians a search looks at, or the NO_SUCH_THERAPIST reply."""
+            clinician_name: str | None, conn=None) -> _Search | str:
+    """The days and clinicians a search looks at, or the NO_SUCH_THERAPIST reply. `conn` reads the
+    clinic directory for the no-such-therapist / no-gender replies (other clinics); without one they
+    name only this clinic."""
     if when == "specific_month" and month is None and specific_date is not None:
         month = specific_date.replace(day=1)  # the model sent a day of the month instead
     if when != "specific_date":
@@ -790,15 +881,10 @@ def _search(context: BookingContext, settings: Settings, *, when: str,
     if clinician_name:
         pool = match_clinicians(context.clinicians, clinician_name)
         if not pool and (gender := gender_request(context.clinicians, clinician_name)):
-            return no_gender_message(context, gender)
+            return no_gender_message(context, gender, therapist_directory(conn, context))
         if not pool:
-            names = ", ".join(c["display_name"] for c in context.clinicians)
-            return (
-                f"NO_SUCH_THERAPIST: no therapist named {clinician_name} sees "
-                f"{context.case_type['name']} patients at {context.location['name']}. "
-                f"Therapists there: {names}. Ask if one of them is fine, or offer the earliest "
-                "time with any therapist."
-            )
+            return no_such_therapist_message(context, clinician_name,
+                                             therapist_directory(conn, context))
     return _Search(start, end, pool, asked, moved)
 
 

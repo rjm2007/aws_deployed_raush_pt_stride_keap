@@ -99,3 +99,42 @@ def test_sheet_case_pelvic_asks_which_pelvic_evaluation(env):
     with pytest.raises(ValueError, match="WHICH_SERVICE"):
         slot_booking.find_slots(env.trace, lead_id=env.lead(lead_type="pelvic"), call_id="c",
                                 when="earliest", providers=env.stride, settings=env.settings())
+
+
+def other_clinic(env, name, therapist, gender, *, active=True):
+    """A second clinic where `therapist` sees Physical Therapy (the fixture's service)."""
+    clinic = env.one("insert into booking_locations(practice_id,name,stride_location_id,timezone,"
+                     "is_active) values(%s,%s,3171,'America/New_York',%s) returning id",
+                     env.practice_id, name, active)["id"]
+    person = env.one("insert into clinicians(practice_id,stride_user_id,display_name,gender) "
+                     "values(%s,5990,%s,%s) returning id", env.practice_id, therapist, gender)["id"]
+    service = env.one("select id from case_types where practice_id=%s and name='Physical Therapy'",
+                      env.practice_id)["id"]
+    env.db.execute("insert into clinician_assignments(clinician_id,booking_location_id,case_type_id) "
+                   "values(%s,%s,%s)", (person, clinic, service))
+
+
+def test_no_gender_here_names_the_clinic_that_has_one(env):
+    """Owner 2026-11-29: offer the clinic where that gender sees the service, or say none does."""
+    genders(env, c5981="male", c5982="male")
+    assert "No clinic has a female therapist for Physical Therapy." in env.find(
+        env.lead(), clinician_name="female")
+    other_clinic(env, "Dana Point", "Nora Diaz", "female", active=False)
+    assert "No clinic has a female therapist" in env.find(env.lead(), clinician_name="female")
+    env.db.execute("update booking_locations set is_active=true where practice_id=%s",
+                   (env.practice_id,))
+    reply = env.find(env.lead(), clinician_name="a female therapist")
+    assert reply.startswith("NO_THERAPIST_OF_GENDER: no female therapist sees Physical Therapy "
+                            "patients at Laguna Niguel.")
+    assert ("A female therapist sees Physical Therapy patients at: Dana Point (Nora Diaz). Tell the "
+            "caller, then offer: any therapist here, Dana Point, or the front desk.") in reply
+
+
+def test_a_therapist_at_another_clinic_is_offered_there(env):
+    other_clinic(env, "Dana Point", "Nora Diaz", "female")
+    reply = env.find(env.lead(), clinician_name="Nora")
+    assert reply.startswith("NO_SUCH_THERAPIST: Nora Diaz doesn't see Physical Therapy patients at "
+                            "Laguna Niguel; they see them at Dana Point.")
+    assert "Offer: Dana Point with Nora Diaz, a therapist here, or the front desk." in reply
+    assert env.find(env.lead(), clinician_name="Maria").startswith(
+        "NO_SUCH_THERAPIST: no therapist named Maria")
