@@ -62,6 +62,21 @@ otherwise the default case type is used.
   - `NO_SUCH_THERAPIST: <Name> doesn't see <service> patients. Therapists here: ... Ask if one of them is fine,
     or offer the front desk.` (a therapist who doesn't see this service anywhere)
   - `NO_SUCH_THERAPIST: no therapist named <X> sees ...` (nobody by that name, as before).
+  - A therapist with no gender set is never counted as either: then the reply says `no female therapist is
+    listed for ...` / `No clinic lists a female therapist for ...` and logs `therapist_gender_missing` (count
+    only), so it never claims more than our list shows (breaker, 2026-11-29). Demo: all 5 therapists have one.
+- A therapist the patient rules out (breaker, then strict after the review, 2026-11-29): only a value that is
+  exactly `not <X>` (or `anyone but <X>` / `anyone except <X>`, any case and spacing) where `<X>` is exactly one
+  therapist at this clinic (every word, as `match_clinicians` reads a name: `excluded_therapist`) or a gender
+  word (`excluded_gender`: a ruled-out gender is a request for the other one, so "not female" = "male" with the
+  usual gender replies). Everything else ("no preference", "not sure", "Alan but mornings", "not Alan Rome but
+  Thao", "not Alan, not Thursday", "not Alen", "no Alan") takes the path it took before (checked against HEAD
+  65b5926): NO_SUCH_THERAPIST etc., never a search of everyone. An exclusion searches everyone else (reply "with
+  anyone but Alan Rome"); after NOT_AVAILABLE / TAKEN the other times keep it (`_alternatives`); no openings =
+  `NO_OPENINGS_FOR_THERAPIST: No one but Alan Rome has ... Never search without a therapist ...`; nobody else
+  there = `NO_OTHER_THERAPIST: Alan Rome is the only therapist who sees ... Others see <service> at: <Clinic>
+  (<names>) ...` (or "No other clinic has another therapist for ..."). Voice sends no such value today, so
+  voice is unchanged.
 - A day (or month) past the cache (`BOOKING_CACHE_DAYS` from the booking calendar's today, so 90 days; 31 before
   2026-10-23; with `BOOKING_TODAY_OVERRIDE` the asked day is first moved onto the pinned calendar) answers
   `NOTHING_IN_RANGE: <day> is too far ahead to book yet; we can only book up to <last day>. ...` with the

@@ -3161,3 +3161,22 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
   (`maybe_wrong_surname`); the test chat now searches the name as given first, like live.
 - SMS prompt step 1 and the SMS tool descriptions follow the new replies; the voice prompt is changed in Vapi (copy dc3d9c49, mirror `config/vapi_booking_assistant_prompt.md`). Tests: `test_therapist_elsewhere.py`, `test_therapist_gender_integration.py`.
 
+### 2026-11-29 — Elliot by text follows the voice agent's therapist rules; "not Alan" never searches Alan (demo, built, not deployed)
+
+- Test chat run (demo sandbox, read-only, 17 cases x 2, `Reference/SMS/sms-tests-2026-11-29/`): "anyone other
+  than Alan" searched with no therapist, got only Alan's times and told the patient only Alan was free; "no
+  female therapist at Dana Point" instead of "None of our offices has ..."; no front desk choice when a therapist
+  doesn't see the service; "Thursday morning" lost mornings on the next search.
+- SMS prompt Booking steps 1a to 1d (keep the therapist wish and time of day in every later search, also after a
+  clinic change; never ask the preference twice; anyone drops it; the not-here choices with the front desk last;
+  another clinic only when a reply names it; no identical repeat search), two examples, `find_times` descriptions.
+- `slot_booking` (strict after the reviewer / breaker round): an exclusion only for a value that is exactly
+  "not <X>" / "anyone but|except <X>" with <X> one therapist here (`excluded_therapist`) or a gender
+  (`excluded_gender` = the other gender); every other value as before (no voice change). Kept after
+  NOT_AVAILABLE / TAKEN (`_alternatives`), "No one but <X> has openings" (`_no_openings`), `NO_OTHER_THERAPIST`
+  names where others see the service. `sms_agent_tools`: `resolve_therapist`, `closest_therapist`,
+  `surname_retry`, `same_therapist` never fit one word of a negated value (breaker gap a).
+- A therapist with no gender: NO_THERAPIST_OF_GENDER says "listed" / "No clinic lists ..." and logs
+  `therapist_gender_missing` (breaker gap b). Demo data: all 5 active therapists have a gender.
+- Tests: `tests/test_therapist_exclusion.py`.
+

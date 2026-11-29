@@ -293,6 +293,23 @@ see `docs/BOOKING_ENGINE.md`). The
 booking guard accepts a model therapist that shares a word with the card's (`same_therapist`); the
 booking always uses the card's therapist.
 
+Therapist rules (owner, 2026-11-29, same as the voice agent; prompt Booking steps 1a to 1d): the `therapist`
+value is a name, "female" / "male", or exactly "not <full name>" (never with a gender or a second name; "no,
+Alan" = ask "Alan, or anyone but Alan?"); it and the time of day (also one said with a day, "Thursday morning")
+go into every later `find_times` until the patient changes them, also for another clinic, day or week; the
+preference is never asked twice; "anyone is fine" drops the therapist only; another name or gender replaces it.
+NO_THERAPIST_OF_GENDER / NO_SUCH_THERAPIST / NO_OTHER_THERAPIST: one line saying what the reply says, then its
+choices with the front desk last (-> hand_off wants_person); "None of our offices has a female therapist for
+<service>" when no clinic has one; another clinic only when a reply names it; every choice turned down ->
+hand_off wants_person. No identical search right after the same search (a retry after an error, or going back
+to an earlier clinic / day / therapist, is new). The engine's strict "not <X>" rule is in
+`docs/BOOKING_ENGINE.md`; on the SMS side `resolve_therapist`, `closest_therapist`, `surname_retry` and
+`same_therapist` never fit one word of a value with not / no / but / except / other than ... to a therapist
+(`slot_booking.NEGATION_WORDS`), and confirm_visit's NOT_AVAILABLE says "with anyone but Alan Rome". Test chat
+runs: workspace `Reference/SMS/sms-tests-2026-11-29/` (`run_cases.py`, `breaker_cases.py` in the demo api
+container, `reply_sandbox` only; `--fix` loads local files from the container's /tmp). Tests:
+`tests/test_therapist_exclusion.py`.
+
 Repeats in code (2026-11-02, ho-01..06, x-02, fact-05, sf-02): a `hand_off` for the same reason already
 done in this reply or (live) a `sms_front_desk` card with that reason still open and flagged in the last
 24 h, a `report_outcome case_change` with a `case_change_asked` card still open and flagged in the last

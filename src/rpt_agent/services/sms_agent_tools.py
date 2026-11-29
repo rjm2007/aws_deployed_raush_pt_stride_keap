@@ -457,6 +457,11 @@ def same_therapist(on_card: str, named: str) -> bool:
     one = [{"display_name": on_card}]
     if slot_booking.match_clinicians(one, named):
         return True
+    if (words := slot_booking.ruled_out_words(named)) is not None:
+        # "not Alan": any card but Alan's (the search ruled Alan out).
+        return not slot_booking.match_clinicians(one, words)
+    if slot_booking.NEGATION_WORDS.search(str(named or "")):
+        return False  # never one word of "no Alan" / "anyone but Alan, mornings" as a name
     return any(slot_booking.match_clinicians(one, word) for word in str(named or "").split())
 
 
@@ -474,9 +479,18 @@ def resolve_therapist(context: slot_booking.BookingContext, named: str | None,
     clinicians = context.clinicians
     if slot_booking.match_clinicians(clinicians, named):
         return named
-    if gender := slot_booking.wanted_gender(named):
+    if (excluded := slot_booking.excluded_therapist(clinicians, named)) is not None:
+        # "not Alan" with nobody else here (the match above found no one).
+        raise ValueError(slot_booking.no_other_therapist_message(
+            context, excluded, slot_booking.therapist_directory(conn, context)))
+    if gender := slot_booking.excluded_gender(named) or slot_booking.wanted_gender(named):
         raise ValueError(slot_booking.no_gender_message(
             context, gender, slot_booking.therapist_directory(conn, context)))
+    if slot_booking.NEGATION_WORDS.search(str(named)):
+        # Never fit one word of "not Alen" / "no Alan" / "anyone but Alan, mornings" to a
+        # clinician: that word is the therapist they don't want (breaker, 2026-11-29).
+        raise ValueError(slot_booking.no_such_therapist_message(
+            context, named, slot_booking.therapist_directory(conn, context)))
     fits = {clinician["display_name"]
             for word in str(named).split() if not slot_booking.wanted_gender(word)
             for clinician in slot_booking.match_clinicians(clinicians, word)}
@@ -496,6 +510,15 @@ def maybe_wrong_surname(reply: str) -> bool:
     or for another service (2026-11-29) is a real person: the reply offers them instead."""
     return (reply.startswith(slot_booking.NO_SUCH_NAME_PREFIX)
             and slot_booking.SEVERAL_ELSEWHERE_MARK not in reply)
+
+
+def surname_retry(context: slot_booking.BookingContext, named: str, reply: str) -> str | None:
+    """The one clinician a NO_SUCH_THERAPIST name can mean, for one more search, or None. Never for
+    a name the patient ruled out ("not Alan", "anyone but Alan"): that is no wrong surname."""
+    if not maybe_wrong_surname(reply) or slot_booking.NEGATION_WORDS.search(str(named)):
+        return None
+    better = closest_therapist(context, named)
+    return better if better != named else None
 
 
 def closest_therapist(context: slot_booking.BookingContext, named: str) -> str:
@@ -806,9 +829,12 @@ class _BaseTools:
         if slot is None:
             others = slot_booking.alternatives(self.trace, context, self._offer_key(), wanted_day,
                                                therapist)
+            # "with anyone but Alan Rome", never "with not Alan" (reviewer, 2026-11-29).
+            who = (f" with {slot_booking.spoken_therapist(context.clinicians, therapist)}"
+                   if therapist else "")
             return ToolResult(
                 f"NOT_AVAILABLE: {texts.card_time(wanted_time)} on {texts.long_day(wanted_day)} "
-                f"is not an open time{f' with {therapist}' if therapist else ''}. {others}",
+                f"is not an open time{who}. {others}",
                 "confirm_visit", f"{_summary_when(wanted_day, wanted_time)} is not open")
         state = self.birthday_state()
         if state.confirmed is None:
@@ -1015,8 +1041,8 @@ class LiveTools(_BaseTools):
         if therapist and maybe_wrong_surname(output):
             # A wrong surname: search again with the one clinician it can mean, if only one.
             with self._conn() as conn:
-                better = closest_therapist(self._context(conn, clinic, service), therapist)
-            if better != therapist:
+                better = surname_retry(self._context(conn, clinic, service), therapist, output)
+            if better:
                 output = search(better)
         return ToolResult(output, "find_times", f"Looked for times ({when})")
 
@@ -1270,10 +1296,8 @@ class SandboxTools(_BaseTools):
             # As live: the name as given first, the one clinician it can mean only after a
             # NO_SUCH_THERAPIST that names nobody elsewhere (2026-11-29).
             output = search(therapist)
-            if therapist and maybe_wrong_surname(output):
-                better = closest_therapist(context, therapist)
-                if better != therapist:
-                    output = search(better)
+            if therapist and (better := surname_retry(context, therapist, output)):
+                output = search(better)
         return ToolResult(output, "find_times", f"Looked for times ({when}) in the real cache")
 
     def list_therapists(self, *, clinic: str | None = None) -> ToolResult:

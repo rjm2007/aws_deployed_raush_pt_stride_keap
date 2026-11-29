@@ -333,9 +333,63 @@ def wanted_gender(name: str | None) -> str | None:
     return genders.pop() if words and len(genders) == 1 and None not in genders else None
 
 
+# A therapist the patient rules out (breaker and reviewer, 2026-11-29): only a value that is
+# exactly "not <X>" (or "anyone but <X>" / "anyone except <X>") where <X> is one therapist at this
+# clinic or a gender word. Read word by word, "not Alan" matched Alan and the search offered him. Anything else
+# ("no preference", "not sure", "Alan but mornings", "not Alen") takes the path it took before.
+NOT_PREFIX = re.compile(r"^(?:not|anyone but|anyone except)\s+(.+)$", re.IGNORECASE)
+OPPOSITE_GENDER = {"female": "male", "male": "female"}
+# Words that turn a name around; only used to never guess a name from such a value (see
+# sms_agent_tools.resolve_therapist), never to search.
+NEGATION_WORDS = re.compile(r"\b(?:not|no|but|except|excluding|besides|without|other than|"
+                            r"apart from|instead of|rather than)\b", re.IGNORECASE)
+
+
+def ruled_out_words(name: str | None) -> str | None:
+    """<X> of a therapist value that is exactly "not <X>" (any case and spacing), else None."""
+    found = NOT_PREFIX.match(" ".join(str(name or "").split()))
+    return found.group(1) if found and _name_tokens(found.group(1)) else None
+
+
+def excluded_therapist(clinicians: list[dict[str, Any]], name: str | None) -> dict[str, Any] | None:
+    """The one clinician here a "not <X>" value rules out, else None (strict: <X> must match
+    exactly one of them, every word, as match_clinicians reads a name)."""
+    words = ruled_out_words(name)
+    if words is None or wanted_gender(words):
+        return None
+    hits = [c for c in clinicians if _names_match(c["display_name"], words)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def excluded_gender(name: str | None) -> str | None:
+    """A ruled-out gender is a request for the other one: "not female" / "anyone except a man"."""
+    words = ruled_out_words(name)
+    gender = wanted_gender(words) if words else None
+    return OPPOSITE_GENDER[gender] if gender else None
+
+
+def without(clinicians: list[dict[str, Any]], excluded: dict[str, Any]) -> list[dict[str, Any]]:
+    return [c for c in clinicians if c is not excluded]
+
+
+def spoken_therapist(clinicians: list[dict[str, Any]], name: str,
+                     pool: list[dict[str, Any]] | None = None) -> str:
+    """A therapist value in words for a reply: "Thao Nguyen", "a female therapist", "anyone but
+    Alan Rome"; else the value as given."""
+    if pool is not None and len(pool) == 1:
+        return pool[0]["display_name"]
+    if gender := gender_request(clinicians, name):
+        return f"a {gender} therapist"
+    if (excluded := excluded_therapist(clinicians, name)) is not None:
+        return f"anyone but {excluded['display_name']}"
+    return name
+
+
 def gender_request(clinicians: list[dict[str, Any]], name: str | None) -> str | None:
     """The gender a therapist request asks for, as match_clinicians reads it: None when the words
     name a real therapist here, or are a name, not a gender (reviewer 2026-11-27)."""
+    if opposite := excluded_gender(name):
+        return opposite
     gender = wanted_gender(name)
     tokens = _name_tokens(name or "")
     if not gender or any(all(token in _name_tokens(c["display_name"]) for token in tokens)
@@ -351,7 +405,19 @@ def no_gender_message(context: BookingContext, gender: str,
     asking for a woman was sent to Mission Viejo, which has none either)."""
     names = ", ".join(_described(c) for c in context.clinicians)
     service = context.case_type["name"]
-    reply = (f"NO_THERAPIST_OF_GENDER: no {gender} therapist sees {service} patients at "
+    # A therapist with no gender set (clinicians.gender null) is never counted as either, so "no
+    # clinic has a female therapist" could be wrong (breaker, 2026-11-29): then the reply only says
+    # what our list shows ("lists") and the missing gender is logged for staff to fill in.
+    unset = [c["display_name"] for c in context.clinicians if not c.get("gender")]
+    if directory is not None:
+        unset += [name for _, people in _elsewhere(context, directory,
+                                                   lambda therapist: not therapist.gender)
+                  for name in people]
+    if unset:
+        logger.warning("therapist_gender_missing", extra={"count": len(set(unset))})
+    has = "lists" if unset else "has"
+    reply = (f"NO_THERAPIST_OF_GENDER: no {gender} therapist "
+             f"{'is listed for' if unset else 'sees'} {service} patients at "
              f"{context.location['name']}. Therapists there: {names}.")
     if directory is None:
         return (f"{reply} Tell the caller, then ask if any therapist is fine and search again "
@@ -362,8 +428,28 @@ def no_gender_message(context: BookingContext, gender: str,
         others = _or([clinic.name for clinic, _ in places])
         return (f"{reply} A {gender} therapist sees {service} patients at: {listed}. Tell the "
                 f"caller, then offer: any therapist here, {others}, or the front desk.")
-    return (f"{reply} No clinic has a {gender} therapist for {service}. Tell the caller, then "
+    return (f"{reply} No clinic {has} a {gender} therapist for {service}. Tell the caller, then "
             "offer: any therapist here or the front desk.")
+
+
+def no_other_therapist_message(context: BookingContext, excluded: dict[str, Any],
+                               directory: Directory | None = None) -> str:
+    """Everyone who sees this service at this clinic is the therapist the patient ruled out; with
+    the directory, where other therapists see it (reviewer, 2026-11-29)."""
+    person, service = excluded["display_name"], context.case_type["name"]
+    reply = (f"NO_OTHER_THERAPIST: {person} is the only therapist who sees {service} patients at "
+             f"{context.location['name']}. Never search for {person}.")
+    places = (_elsewhere(context, directory, lambda therapist: therapist.name != person)
+              if directory is not None else [])
+    if places:
+        listed = ", ".join(f"{clinic.name} ({_and(people)})" for clinic, people in places)
+        return (f"{reply} Others see {service} at: {listed}. Offer: "
+                f"{_or([clinic.name for clinic, _ in places])}, {person} after all, or the front "
+                "desk.")
+    if directory is not None:
+        return f"{reply} No other clinic has another therapist for {service}. Offer: {person} " \
+               "after all, or the front desk."
+    return f"{reply} Offer: {person} after all, or the front desk."
 
 
 # Read by sms_agent_tools.maybe_wrong_surname: keep the wording in one place.
@@ -388,7 +474,8 @@ def no_such_therapist_message(context: BookingContext, name: str,
     named: dict[int, tuple[str, list[str]]] = {}
     # "female Priya" / "a woman, Priya Desai": the gender words keep the name from matching, so
     # look again with the name words only (breaker, 2026-11-29).
-    core = " ".join(t for t in _name_tokens(name) if t not in GENDER_WORDS and t not in GENDER_FILLER)
+    core = " ".join(t for t in _name_tokens(name)
+                    if t not in GENDER_WORDS and t not in GENDER_FILLER)
     spoken = name if any(_names_match(t.name, name) for c in directory.clinics
                          for t in c.therapists) or not core else core
     for clinic in directory.clinics:
@@ -473,6 +560,10 @@ def match_clinicians(clinicians: list[dict[str, Any]], name: str) -> list[dict[s
     wanted = _name_tokens(name)
     if not wanted:
         return []
+    if opposite := excluded_gender(name):
+        return [clinician for clinician in clinicians if clinician.get("gender") == opposite]
+    if (excluded := excluded_therapist(clinicians, name)) is not None:
+        return without(clinicians, excluded)  # never the therapist they ruled out
     named = [clinician for clinician in clinicians if _names_match(clinician["display_name"], name)]
     # A real name wins ("Guy Smith" is a person); only then the words as a gender.
     gender = None if named else wanted_gender(name)
@@ -899,6 +990,10 @@ def _search(context: BookingContext, settings: Settings, *, when: str,
     pool = context.clinicians
     if clinician_name:
         pool = match_clinicians(context.clinicians, clinician_name)
+        if not pool and (excluded := excluded_therapist(context.clinicians,
+                                                        clinician_name)) is not None:
+            return no_other_therapist_message(context, excluded,
+                                              therapist_directory(conn, context))
         if not pool and (gender := gender_request(context.clinicians, clinician_name)):
             return no_gender_message(context, gender, therapist_directory(conn, context))
         if not pool:
@@ -944,8 +1039,9 @@ def _offer(
     ids = [clinician["id"] for clinician in pool]
     where = f"{context.case_type['name']} at {context.location['name']}"
     gender = gender_request(context.clinicians, clinician_name)
-    who = (f" with {pool[0]['display_name']}" if clinician_name and len(pool) == 1
-           else f" with a {gender} therapist" if gender else "")
+    who = f" with {spoken_therapist(context.clinicians, clinician_name, pool)}" if (
+        clinician_name and (len(pool) == 1 or gender
+                            or excluded_therapist(context.clinicians, clinician_name))) else ""
     today, horizon_end = context.now_local.date(), _search_limit(context, end)
     too_far = start > _booking_end(context)
     # The calendar and last-bookable-day note only where it is needed: a too-far reply, and a search
@@ -1012,6 +1108,16 @@ def _offer(
 
 def _no_openings(context: BookingContext, pool: list[dict[str, Any]], clinician_name: str | None,
                  note: str = "", *, days: int) -> str:
+    if (excluded := excluded_therapist(context.clinicians, clinician_name)) is not None:
+        # Reviewer / breaker 2026-11-29: "search again without a therapist" would offer the very
+        # therapist they ruled out, and pool[0] named only one of the others.
+        person = excluded["display_name"]
+        return (
+            f"NO_OPENINGS_FOR_THERAPIST: {note}No one but {person} has {context.case_type['name']} "
+            f"openings at {context.location['name']} in the next {days} days. Never search "
+            f"without a therapist (that offers {person}). Ask if {person} is fine after all, or "
+            "offer the front desk; another clinic only if the patient names one."
+        )
     gender = gender_request(context.clinicians, clinician_name)
     if gender and len(pool) < len(context.clinicians):
         return (
@@ -1205,6 +1311,14 @@ def _alternatives(trace: WorkflowTrace, context: BookingContext, call_key: str |
     # therapist" got male times after TAKEN); a named therapist stays as before (any therapist).
     gender = gender_request(context.clinicians, clinician_name)
     pool = [c for c in context.clinicians if c.get("gender") == gender] if gender else []
+    # A therapist they ruled out stays out (reviewer / breaker 2026-11-29: "not Alan" got Alan's
+    # times after NOT_AVAILABLE).
+    excluded = excluded_therapist(context.clinicians, clinician_name)
+    if excluded is not None:
+        pool = without(context.clinicians, excluded)
+        if not pool:
+            return (f"There are no other openings soon with anyone but "
+                    f"{excluded['display_name']}. Offer the front desk.")
     ids = [c["id"] for c in (pool or context.clinicians)]
     with transaction() as conn:
         slots = [] if too_far else search_slots(conn, context, start=max(day, today),
