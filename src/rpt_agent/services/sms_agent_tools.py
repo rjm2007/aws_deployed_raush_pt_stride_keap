@@ -403,6 +403,17 @@ def call_tool(tools: AgentTools, name: str, arguments: dict[str, Any] | None,
 
 # --- shared rules ----------------------------------------------------------------------------------
 
+def _parse_after(value: str | None):
+    """find_times after_time ("9:30 AM"): the last time already offered on that day, or None."""
+    if not value or not str(value).strip():
+        return None
+    try:
+        return slot_booking.parse_clock(value)
+    except ValueError:
+        raise ValueError("BAD_AFTER_TIME: send after_time as the time you listed, like 9:30 "
+                         "AM.") from None
+
+
 def _parse_day(value: str | None, label: str) -> date | None:
     if not value:
         return None
@@ -622,7 +633,8 @@ class _BaseTools:
 
     def find_times(self, *, when: str, specific_date: str | None = None, month: str | None = None,
                    time_of_day: str | None = None, therapist: str | None = None,
-                   clinic: str | None = None, service: str | None = None) -> ToolResult:
+                   clinic: str | None = None, service: str | None = None,
+                   after_time: str | None = None) -> ToolResult:
         asked = str(when or "").strip().lower()
         when = search_when(when, self.history, specific_date, self.search_todays())
         if when == "tomorrow":
@@ -630,7 +642,7 @@ class _BaseTools:
         try:
             result = self._find_times(when=when, specific_date=specific_date, month=month,
                                       time_of_day=time_of_day, therapist=therapist, clinic=clinic,
-                                      service=service)
+                                      service=service, after=_parse_after(after_time))
             result.output = name_search_day(result.output, asked=asked,
                                             searched=str(when or "").strip().lower())
             return result
@@ -1024,7 +1036,8 @@ class LiveTools(_BaseTools):
 
     def _find_times(self, *, when: str, specific_date: str | None = None, month: str | None = None,
                     time_of_day: str | None = None, therapist: str | None = None,
-                    clinic: str | None = None, service: str | None = None) -> ToolResult:
+                    clinic: str | None = None, service: str | None = None,
+                    after: Any = None) -> ToolResult:
         if service:
             with self._conn() as conn:
                 self._service_context(conn, clinic, service)  # CASE_CHANGE for another service
@@ -1035,7 +1048,7 @@ class LiveTools(_BaseTools):
                 specific_date=_parse_day(specific_date, "date"), month=_parse_day(month, "month"),
                 time_of_day=time_of_day, clinician_name=name, location_name=clinic,
                 case_type_name=service, settings=self.settings, providers=self.providers,
-                same_day_first=True)
+                same_day_first=True, after=after)
 
         output = search(therapist)
         if therapist and maybe_wrong_surname(output):
@@ -1282,7 +1295,8 @@ class SandboxTools(_BaseTools):
 
     def _find_times(self, *, when: str, specific_date: str | None = None, month: str | None = None,
                     time_of_day: str | None = None, therapist: str | None = None,
-                    clinic: str | None = None, service: str | None = None) -> ToolResult:
+                    clinic: str | None = None, service: str | None = None,
+                    after: Any = None) -> ToolResult:
         with self._conn() as conn:
             context = self._service_context(conn, clinic, service)
 
@@ -1291,7 +1305,7 @@ class SandboxTools(_BaseTools):
                     self.trace, conn, context, when=when,
                     specific_date=_parse_day(specific_date, "date"),
                     month=_parse_day(month, "month"), time_of_day=time_of_day,
-                    clinician_name=name, same_day_first=True)
+                    clinician_name=name, same_day_first=True, after=after)
 
             # As live: the name as given first, the one clinician it can mean only after a
             # NO_SUCH_THERAPIST that names nobody elsewhere (2026-11-29).

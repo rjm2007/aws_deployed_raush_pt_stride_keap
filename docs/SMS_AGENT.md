@@ -533,6 +533,19 @@ gpt-6.1-sol, gpt-5.4-mini (`TEST_MODELS`); any other model is a 422. Limits: the
 "Start a new chat with the same setup" (a 422 there cannot be retried). A text over max_text_chars is refused
 in words; nothing is trimmed.
 
+### "Anything else?", "the week after" and the hand-off reply (owner, 2026-11-29)
+
+"anything else?", "other times?", or a search that returns only times already listed = `find_times`
+`when=specific_date` with the day of the last time listed and `after_time` that time (new nullable parameter):
+`slot_booking.find_slots(..., after=)` / `find_slots_readonly(..., after=)` set `BookingContext.offered_until`
+and every `search_slots` of that search starts after it, so the rest of that day comes before later days
+(round-3 check c12 / c13). Never "nothing else" before that search. Voice never passes `after`: unchanged.
+"The week after" = the week (Mon to Sun) after the last one searched or listed: `next_week` / `in_two_weeks`
+when it is one of those, else `specific_date` its Monday.
+After HANDED_OFF the prompt says NO_REPLY, except the line a rule gives, times searched in that turn, or an
+answer to another question in the same text. A code drop was tried and removed (it lost those answers 10/10).
+Tests: `tests/test_sms_anything_else.py`, `tests/test_sms_agent_prompt_round2.py`.
+
 ### Same day at other times (client, 2026-11-17)
 
 `find_times` searches with `slot_booking`'s `same_day_first`: nothing at the time of day asked offers the

@@ -3180,3 +3180,13 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
   `therapist_gender_missing` (breaker gap b). Demo data: all 5 active therapists have a gender.
 - Tests: `tests/test_therapist_exclusion.py`.
 
+### 2026-11-29 — Elliot by text: no own line after a hand-off; "anything else?" and "the week after" look further (owner; demo, built, not deployed)
+
+- Prompt only for the hand-off: after HANDED_OFF, NO_REPLY except a rule's line, times searched then, or an answer
+  to another question in the same text; ALREADY_HANDED_OFF = never hand_off again. A code drop was tried and
+  removed (round-3 check: a second question went unanswered 10/10).
+- "anything else?" / "other times?": `find_times` `after_time` (nullable) with `specific_date` = the last time
+  listed; the engine (`find_slots` / `find_slots_readonly` `after`, `BookingContext.offered_until`) searches after
+  it, so the rest of that day comes first. Voice never sends it. "The week after" = the week after the last one
+  searched or listed.
+- Tests: `test_sms_anything_else.py`, `test_sms_agent_prompt_round2.py`.

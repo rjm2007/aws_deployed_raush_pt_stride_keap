@@ -105,6 +105,9 @@ class BookingContext:
     settings: Settings = field(repr=False)
     sync_state: dict[int, dict[str, Any]] = field(default_factory=dict)
     booking_enabled: bool = False
+    # SMS "anything else?" (owner, 2026-11-29): only times after this clinic-local moment (the last
+    # time already offered), so the rest of that day comes before later days. None = as before.
+    offered_until: datetime | None = None
 
     @property
     def timezone(self) -> str:
@@ -800,6 +803,8 @@ def search_slots(
     limit: int = OFFER_COUNT,
 ) -> list[dict[str, Any]]:
     earliest = context.now_local + timedelta(minutes=context.settings.booking_min_notice_minutes)
+    if context.offered_until is not None:
+        earliest = max(earliest, context.offered_until + timedelta(seconds=1))
     window = TIME_OF_DAY.get(time_of_day or "")
     rows = conn.execute(
         "select s.id,s.clinician_id,s.local_date,s.local_time,s.start_utc,s.end_utc,s.timezone,"
@@ -893,6 +898,7 @@ def find_slots(
     settings: Settings | None = None,
     providers: ProviderClients | None = None,
     same_day_first: bool = False,
+    after: clock_time | None = None,
 ) -> str:
     settings = settings or get_settings()
     providers = providers or _fast_providers(settings)
@@ -907,6 +913,7 @@ def find_slots(
                          clinician_name=clinician_name, conn=conn)
         if isinstance(search, str):
             return search
+        _only_after(context, search, when, after)
         # A default search reads only the first chunk, as before; a later date or month also
         # reads the chunk(s) it falls in (its fallbacks use whatever else is cached).
         needed = sorted({0, *chunks_for(context, search.start,
@@ -932,6 +939,7 @@ def find_slots_readonly(
     clinician_name: str | None = None,
     month: date | None = None,
     same_day_first: bool = False,
+    after: clock_time | None = None,
 ) -> str:
     """find_slots for the SMS agent's test chat: the same search and reply on the cached openings,
     but nothing is remembered and Stride is never called (the sandbox writes nothing)."""
@@ -941,8 +949,22 @@ def find_slots_readonly(
                      month=month, clinician_name=clinician_name, conn=conn)
     if isinstance(search, str):
         return search
+    _only_after(context, search, when, after)
     return _offer(trace, conn, context, None, search, time_of_day, clinician_name, when,
                   same_day_first=same_day_first)
+
+
+def _only_after(context: BookingContext, search: _Search, when: str,
+                after: clock_time | None) -> None:
+    """SMS "anything else?": the search starts after `after` on the day asked (specific_date), so
+    the rest of that day comes first, then later days. The voice agent never passes it."""
+    if after is None:
+        return
+    if when != "specific_date":
+        raise ValueError("BAD_AFTER_TIME: after_time needs when=specific_date with the day of the "
+                         "last time offered.")
+    context.offered_until = datetime.combine(search.start, after,
+                                             tzinfo=ZoneInfo(context.timezone))
 
 
 @dataclass

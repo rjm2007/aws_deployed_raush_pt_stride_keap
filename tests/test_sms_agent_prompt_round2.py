@@ -130,3 +130,29 @@ def test_no_remark_on_whether_the_date_of_birth_matches_the_file():
     # dob-01: "Thanks, we already have your identity confirmed."
     assert "Never remark on whether their date matches our records" in FLAT
     assert '"identity confirmed"' in FLAT
+
+
+def test_anything_else_and_the_week_after_look_past_what_was_listed():
+    """Owner 2026-11-29 (test chat r5 / r7): "anything else?" searched the same week again and said
+    there was nothing else; "the week after?" was read as next week ("same openings")."""
+    assert ('"Anything else?", "other times?", or a reply with only times you already listed = search '
+            "past them: when=specific_date with the day of the last time you listed and after_time "
+            "that time (the rest of that day, then later days). Never say there's nothing else "
+            "before that.") in FLAT
+    after = TOOLS["find_times"]["parameters"]["properties"]["after_time"]
+    assert after["type"] == ["string", "null"]
+    assert "after_time" in TOOLS["find_times"]["parameters"]["required"]
+    assert ('"The week after" = the week (Mon to Sun) after the last one searched or listed: '
+            "next_week or in_two_weeks if it is one of those, else specific_date its Monday.") in FLAT
+    assert "say you have nothing then and ask about another day" not in FLAT
+
+
+def test_after_a_hand_off_our_text_is_the_reply():
+    # Owner 2026-11-29; code drops the model's line too (sms_agent.hand_off_is_the_reply).
+    # Round-3 check: no code drop (a second question lost its answer 10/10); the prompt keeps it.
+    assert ("HANDED_OFF, HANDED_OFF_PAUSED: NO_REPLY (our text is the reply), except the line a rule "
+            "gives (case change, stop calling, directions), times searched then, or an answer to "
+            "another question they asked in the same text (address, hours, front desk open now, a "
+            "time).") in FLAT
+    assert not hasattr(sms_agent, "hand_off_is_the_reply")
+    assert "ALREADY_HANDED_OFF: the front desk already has this; nothing was sent. Never hand_off it again." in FLAT

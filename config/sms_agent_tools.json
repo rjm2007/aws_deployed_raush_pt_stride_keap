@@ -82,6 +82,13 @@
             "null"
           ],
           "description": "Only for someone new (Person texting: someone new) who chose a service: that service as named in Services we book (Other words for services in Context map everyday words to a service). Always null for a patient with a referral: their Service in Context is used, and a different one is a case change."
+        },
+        "after_time": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Only for 'anything else?', 'other times?' or a search that gave only times you already listed: the last time you listed (like '9:30 AM'), with when=specific_date and specific_date = that time's day. The search starts after it: the rest of that day first, then later days. Otherwise null."
         }
       },
       "required": [
@@ -91,7 +98,8 @@
         "time_of_day",
         "therapist",
         "clinic",
-        "service"
+        "service",
+        "after_time"
       ],
       "additionalProperties": false
     },
