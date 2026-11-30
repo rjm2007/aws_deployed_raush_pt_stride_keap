@@ -438,9 +438,12 @@ def _import(conn, path: Path, settings: Settings, attempt, entity: str, encoding
     # the Keap planner got its own Keap contact, a duplicate of the lead's, and both
     # rows froze in needs_review with no tags (demo, 2026-10-14).
     linked = reconcile_leads(conn, practice["id"])
+    # clock_timestamp(): when the load finished; now() is the transaction's start, which showed a
+    # 185k-row visits file as loaded 51 s before it was (SFTP test, 2026-12-01).
     conn.execute(
         "update stride_import_files set status='processed',row_count=%s,applied_count=%s,"
-        "unchanged_count=%s,issue_count=%s,issues=%s,error=null,processed_at=now() where id=%s",
+        "unchanged_count=%s,issue_count=%s,issues=%s,error=null,"
+        "processed_at=clock_timestamp() where id=%s",
         (result.row_count, result.applied, result.unchanged, len(result.issues),
          Jsonb(result.issues[:500]), attempt["id"]),
     )

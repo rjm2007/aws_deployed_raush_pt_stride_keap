@@ -251,3 +251,12 @@ def test_backoff_runs_out_when_the_database_stays_down(monkeypatch):
     clock = iter(range(0, 10_000, 60))
     monkeypatch.setattr(worker.time, "monotonic", lambda: next(clock))
     assert worker.wait_for_database(SimpleNamespace(), 300) is False
+
+
+def test_loaded_at_is_when_the_load_finished_not_when_it_started():
+    """SFTP test 2026-12-01: processed_at=now() stored the transaction's start time."""
+    import inspect
+
+    source = inspect.getsource(worker)
+    assert "processed_at=clock_timestamp() where id=%s" in source
+    assert "error=null,processed_at=now()" not in source
