@@ -3268,3 +3268,8 @@ From the breaker run (`Reference/SFTP/sftp-test-2026-12-01/breaker.md`). Code: `
   record's own Id: 1-9 digits, refused only when it equals the row's own Date Of Birth as digits (no general
   date test; `safe_record_id` for issues unchanged). An export held by the no-newline guard holds later exports
   too (strict oldest-first). One clock (the tick's `now`) for loaded-at and settling.
+- Last review items (same day): loaded-at and the settle check use real time, not the tick's start (a file
+  loaded late in a long tick still settles the full 10 min). A file is parked only after crashing (OSError /
+  ValueError) on 2 separate ticks (`_crashes`, in memory, cleared when it loads or leaves the inbox); the first
+  time it is skipped and the tick goes on, so a server-wide problem never empties the inbox into error.
+  `own_id_ok` also checks `Patient Date Of Birth`.

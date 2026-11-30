@@ -179,6 +179,14 @@ def test_phone_or_the_rows_birthday_in_the_id_column_is_a_row_issue(cell, birthd
         assert str(bad.value) == "not a valid id: Id"
 
 
+def test_birthday_in_a_cases_file_counts_too():
+    from rpt_agent.services.stride_import import own_id_ok
+
+    row = {"Id": "19800101", "Patient Date Of Birth": "1980-01-01"}
+    assert own_id_ok(row, "Id") is False
+    assert own_id_ok({**row, "Patient Date Of Birth": "1975-03-04"}, "Id") is True
+
+
 @pytest.mark.parametrize(("cell", "row_extra"), [
     ("19800101", {}),  # date-like id, no birthday column (appointments)
     ("19800101", {"Date Of Birth": "1975-03-04"}),  # date-like id, another birthday

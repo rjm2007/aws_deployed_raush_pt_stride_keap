@@ -18,6 +18,7 @@ REAL_CHANGED_AT = worker._changed_at
 def inbox(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "_logged_skips", worker.OrderedDict())
     monkeypatch.setattr(worker, "_loaded", {})
+    monkeypatch.setattr(worker, "_crashes", worker.Counter())
     # Tests age a file with os.utime (mtime); ctime cannot be set, so most tests go by mtime. The
     # real rule (max of mtime and ctime) has its own tests below.
     monkeypatch.setattr(worker, "_changed_at", lambda info, now: min(info.st_mtime, now))
@@ -282,7 +283,7 @@ def _fake_load(monkeypatch, status="pending"):
 
     class Conn:
         def execute(self, sql, *args):
-            return SimpleNamespace(fetchone=lambda: {"locked": True})
+            return SimpleNamespace(fetchone=lambda: {"locked": True, "t": None})
 
     class Tx:
         def __enter__(self):
@@ -422,10 +423,14 @@ def test_one_bad_file_does_not_stop_the_others(inbox, monkeypatch):
     inbox.drop(good)
     seen = _tick_fakes(monkeypatch, settings, {bad: UnicodeEncodeError("utf-8", "x", 0, 1, "no"),
                                                good: "processed"})
-    counts = worker.run_stride_import_tick()
+    counts = worker.run_stride_import_tick()  # first crash: skipped, the next file still loads
     assert seen == [bad, good]
+    assert counts["skipped"] == 1 and counts["processed"] == 1
+    assert not settings.stride_error_dir.exists()
+    counts = worker.run_stride_import_tick()  # same file crashes on a second tick: parked
     assert counts["failed"] == 1 and counts["processed"] == 1
     assert [p.name for p in settings.stride_error_dir.rglob("*.csv")] == [bad]
+    assert worker._crashes == {}  # it left the inbox
 
 
 def test_bad_file_that_cannot_be_moved_is_skipped(inbox, monkeypatch):
@@ -438,6 +443,7 @@ def test_bad_file_that_cannot_be_moved_is_skipped(inbox, monkeypatch):
         raise OSError("File name too long")
 
     monkeypatch.setattr(worker, "_move", cannot_move)
+    worker._crashes[GOOD] = 1  # crashed on an earlier tick
     assert worker.run_stride_import_tick()["skipped"] == 1
 
 
@@ -522,6 +528,7 @@ def test_at_most_one_file_is_parked_per_tick(inbox, monkeypatch):
     for name in (first, second, third):
         inbox.drop(name)
     seen = _tick_fakes(monkeypatch, settings, {first: ValueError("a"), second: OSError("b"), third: "processed"})
+    worker._crashes.update({first: 1, second: 1})  # both crashed on an earlier tick
     with pytest.raises(OSError):
         worker.run_stride_import_tick()
     assert seen == [first, second]
@@ -539,6 +546,7 @@ def test_bad_file_is_not_moved_when_its_record_cannot_be_saved(inbox, monkeypatc
         raise psycopg.OperationalError("connection refused")
 
     monkeypatch.setattr(worker, "_record_crash", record_fails)
+    worker._crashes[GOOD] = 1
     assert worker.run_stride_import_tick()["skipped"] == 1
     assert (inbox.folder / GOOD).exists() and not settings.stride_error_dir.exists()
 
@@ -574,7 +582,52 @@ def test_newer_export_waits_behind_an_older_one_cut_mid_row(inbox):
     assert _ready(inbox) == []
 
 
-def test_loaded_time_is_the_ticks_clock(inbox, monkeypatch):
+def test_loaded_time_is_when_the_load_finished_not_the_ticks_start(inbox, monkeypatch):
+    """An earlier 8-minute file in the same tick cut the settle period to 2 minutes."""
     _fake_load(monkeypatch)
-    worker.process_file(inbox.drop(GOOD), _settings(inbox), TRACE, now=1234.0)
-    assert worker._loaded[GOOD][1] == 1234.0
+    settings = _settings(inbox)
+    settings.stride_import_enabled = True
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(worker, "write_heartbeat", lambda *a, **k: True)
+    monkeypatch.setattr(worker, "_flush_refunds", lambda: None)
+    monkeypatch.setattr(worker, "_stop_requested", False)
+    monkeypatch.setattr(worker, "reconcile_leads", lambda *a: {})
+    monkeypatch.setattr(worker, "_practice", lambda *a: {"id": 1, "timezone": "UTC"})
+    path = inbox.drop(GOOD)
+    start = time.time()
+    clock = {"now": start + 480}  # the load finished 8 minutes after the tick started
+    monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
+    worker.run_stride_import_tick(now=start)
+    assert worker._loaded[GOOD][1] == start + 480
+    clock["now"] = start + worker.LOADED_SETTLE_SECONDS + 5  # only 2 minutes after the load
+    worker._archive_settled(settings)
+    assert path.exists()
+    clock["now"] = start + 480 + worker.LOADED_SETTLE_SECONDS + 5
+    worker._archive_settled(settings)
+    assert not path.exists()
+
+
+def test_server_wide_error_never_empties_the_inbox_into_error(inbox, monkeypatch):
+    """Too many open files / a permission problem hits every file: skip them, park none."""
+    settings = _settings(inbox)
+    settings.stride_import_enabled = True
+    names = [f"patients_202610011{h}0000.csv" for h in (0, 1, 2)]
+    for name in names:
+        inbox.drop(name)
+    seen = _tick_fakes(monkeypatch, settings, dict.fromkeys(names, OSError(24, "Too many open files")))
+    assert worker.run_stride_import_tick()["skipped"] == 3
+    assert seen == names and not settings.stride_error_dir.exists()
+
+
+def test_a_file_that_loads_is_forgiven_its_earlier_crash(inbox, monkeypatch):
+    settings = _settings(inbox)
+    settings.stride_import_enabled = True
+    inbox.drop(GOOD)
+    outcomes = {GOOD: ValueError("once")}
+    _tick_fakes(monkeypatch, settings, outcomes)
+    worker.run_stride_import_tick()
+    outcomes[GOOD] = "processed"
+    worker.run_stride_import_tick()
+    outcomes[GOOD] = ValueError("again")
+    assert worker.run_stride_import_tick()["skipped"] == 1  # counted from one again, not parked
+    assert not settings.stride_error_dir.exists()

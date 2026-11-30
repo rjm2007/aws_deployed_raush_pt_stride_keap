@@ -106,6 +106,11 @@ _logged_skips: OrderedDict[str, None] = OrderedDict()
 # Files loaded but still in the inbox: name -> (size, mtime_ns, inode) and when it loaded. In
 # memory only: after a restart a file still in the inbox loads again, which is harmless.
 _loaded: dict[str, tuple[tuple[int, int, int], float]] = {}
+# Crashes per file name, one per tick at most (see run_stride_import_tick). In memory only.
+_crashes: Counter[str] = Counter()
+# A file is parked in error only after crashing on this many ticks: a server-wide problem (too
+# many open files, a permission) must not empty the inbox into error (review, 2026-12-01).
+CRASH_TICKS_BEFORE_PARKING = 2
 # Attempts to give back (per import file id) that could not be saved while the database was down.
 _pending_refunds: Counter[int] = Counter()
 # Set by SIGTERM (docker stop, deploy). Inside an import it raises WorkerStopping so the
@@ -265,8 +270,13 @@ def ready_files(settings: Settings, now: float | None = None) -> list[Path]:
     return sorted(files, key=lambda path: file_sort_key(path.name))
 
 
-def _archive_settled(settings: Settings, now: float) -> None:
-    """Move loaded files that have not changed for LOADED_SETTLE_SECONDS to archive."""
+def _archive_settled(settings: Settings, now: float | None = None) -> None:
+    """Move loaded files that have not changed for LOADED_SETTLE_SECONDS to archive.
+
+    Real time (not the tick's start): a file loaded late in a long tick must still settle the
+    full period (review, 2026-12-01).
+    """
+    now = time.time() if now is None else now
     for name, (signature, loaded_at) in list(_loaded.items()):
         path = settings.stride_inbox_dir / name
         try:
@@ -579,11 +589,7 @@ def _count_failure(path: Path, settings: Settings, trace: WorkflowTrace, attempt
 
 
 def process_file(
-    path: Path,
-    settings: Settings,
-    trace: WorkflowTrace,
-    counts: dict[str, int] | None = None,
-    now: float | None = None,
+    path: Path, settings: Settings, trace: WorkflowTrace, counts: dict[str, int] | None = None
 ) -> str:
     global _in_import
     name = _safe_name(path.name)
@@ -618,7 +624,7 @@ def process_file(
 
     attempt = _start_attempt(settings, path.name, entity, exported_at, sha256, size)
     if attempt["status"] == "processed":
-        _remember_loaded(path, info, now)
+        _remember_loaded(path, info)
         return "duplicate"
     if attempt["attempts"] > settings.stride_import_max_attempts:
         _finish(attempt["id"], "rejected", "gave up after repeated failures")
@@ -685,14 +691,17 @@ def process_file(
         unchanged=result.unchanged,
         issues=len(result.issues),
     )
-    _remember_loaded(path, info, now)
+    _remember_loaded(path, info)
     return "processed"
 
 
-def _remember_loaded(path: Path, info: os.stat_result, now: float | None = None) -> None:
+def _remember_loaded(path: Path, info: os.stat_result) -> None:
     """Keep a loaded file in the inbox until it settles (_archive_settled), by its state before
-    the load: a file still growing during the load counts as changed and loads again."""
-    _loaded[path.name] = (_signature(info), time.time() if now is None else now)
+    the load: a file still growing during the load counts as changed and loads again.
+
+    Loaded-at is the real time the load finished, not the tick's start: an earlier 8-minute file
+    in the same tick would otherwise cut the settle period to 2 minutes (review, 2026-12-01)."""
+    _loaded[path.name] = (_signature(info), time.time())
 
 
 def is_file_fault(exc: BaseException) -> bool:
@@ -757,25 +766,38 @@ def run_stride_import_tick(now: float | None = None) -> dict[str, int]:
     trace = WorkflowTrace("stride_import_tick", SERVICE, uuid4().hex)
     write_heartbeat(settings)
     _flush_refunds()
-    now = time.time() if now is None else now
     parked = False
     for path in ready_files(settings, now):
         if _stop_requested:
             break
         try:
-            outcome = process_file(path, settings, trace, counts, now)
+            outcome = process_file(path, settings, trace, counts)
         except Exception as exc:
-            # Not this file's fault (database down, setup, disk full, a bug), or a second crash
-            # in one tick: stop the tick, the files wait (normal failure / backoff path).
-            if parked or not is_file_fault(exc):
+            # Not this file's fault (database down, setup, disk full, a bug): stop the tick, the
+            # files wait (normal failure / backoff path).
+            if not is_file_fault(exc):
                 raise
-            parked = True
-            outcome = _park_crashed(path, settings, trace, exc)
+            _crashes[path.name] += 1
+            if _crashes[path.name] < CRASH_TICKS_BEFORE_PARKING:
+                # First time: skip it this tick, the next files still load.
+                trace.log("stride_file_crashed", logging.WARNING, file=_safe_name(path.name),
+                          error_category=type(exc).__name__)
+                outcome = "skipped"
+            elif parked:
+                raise  # a second file to park in one tick: stop the tick
+            else:
+                parked = True
+                outcome = _park_crashed(path, settings, trace, exc)
+        if outcome in {"processed", "duplicate"}:
+            _crashes.pop(path.name, None)
         counts[outcome] = counts.get(outcome, 0) + 1
         if outcome in {"retry", "locked", "waiting"}:
             # Strict order: later exports wait until this one lands or is parked.
             break
-    _archive_settled(settings, now)
+    _archive_settled(settings)
+    for name in list(_crashes):  # forget files that left the inbox
+        if not (settings.stride_inbox_dir / name).exists():
+            del _crashes[name]
     reconciled_at = None
     with transaction() as conn:
         if conn.execute(LOCK_SQL).fetchone()["locked"]:

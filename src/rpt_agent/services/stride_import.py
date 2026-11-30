@@ -427,8 +427,9 @@ def own_id_ok(row: dict[str, str], id_column: str) -> bool:
     text = _text(row.get(id_column)) or ""
     if not RECORD_ID.fullmatch(text):
         return False
+    column = "Date Of Birth" if "Date Of Birth" in row else "Patient Date Of Birth"
     try:
-        birthday = _date(row.get("Date Of Birth"))
+        birthday = _date(row.get(column))
     except RowError:
         return True
     return birthday is None or text not in {birthday.strftime("%Y%m%d"), birthday.strftime("%m%d%Y")}
