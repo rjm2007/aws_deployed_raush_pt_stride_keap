@@ -67,6 +67,17 @@ def plain_reason(error: str | None) -> str:
     return "It could not be loaded."
 
 
+def file_alert_title(entity: str | None, status: str) -> str:
+    # "A unrecognized file file from Stride ..." (breaker 2026-12-01, item 1b).
+    if entity not in FILE_LABELS or entity == "unknown":
+        return ("A file with an unrecognized name was not loaded" if status == "rejected"
+                else "A file with an unrecognized name is being retried")
+    label = FILE_LABELS[entity].lower()
+    if status == "rejected":
+        return f"A {label} file from Stride was not loaded"
+    return f"A {label} file is being retried"
+
+
 def _alert(level: str, title: str, detail: str = "") -> dict[str, str]:
     return {"level": level, "title": title, "detail": detail}
 
@@ -190,12 +201,11 @@ def stride_sync_status(conn, practice_id: int, now: datetime | None = None) -> d
         alerts.append(_alert("warning", f"{service['files_unsafe']} item(s) in the Stride folder are not plain files",
                              "Links and special files are never loaded. Please check the SFTP folder."))
     for row in problem_files:
-        label = FILE_LABELS.get(row["entity"], "Stride")
         if row["status"] == "rejected":
-            alerts.append(_alert("problem", f"A {label.lower()} file from Stride was not loaded",
+            alerts.append(_alert("problem", file_alert_title(row["entity"], row["status"]),
                                  plain_reason(row["error"])))
         else:
-            alerts.append(_alert("warning", f"A {label.lower()} file is being retried",
+            alerts.append(_alert("warning", file_alert_title(row["entity"], row["status"]),
                                  "It will be tried again automatically."))
     disk = service["disk_free_percent"]
     if disk is not None and disk < DISK_PROBLEM_PERCENT:

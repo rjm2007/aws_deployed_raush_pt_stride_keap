@@ -11,11 +11,16 @@ import pytest
 import rpt_agent.stride_import_worker as worker
 
 GOOD = "patients_20261001100000.csv"
+REAL_CHANGED_AT = worker._changed_at
 
 
 @pytest.fixture
 def inbox(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "_logged_skips", worker.OrderedDict())
+    monkeypatch.setattr(worker, "_loaded", {})
+    # Tests age a file with os.utime (mtime); ctime cannot be set, so most tests go by mtime. The
+    # real rule (max of mtime and ctime) has its own tests below.
+    monkeypatch.setattr(worker, "_changed_at", lambda info, now: min(info.st_mtime, now))
     folder = tmp_path / "incoming"
     folder.mkdir()
     settings = SimpleNamespace(stride_inbox_dir=folder, stride_file_settle_seconds=60)
@@ -260,3 +265,225 @@ def test_loaded_at_is_when_the_load_finished_not_when_it_started():
     source = inspect.getsource(worker)
     assert "processed_at=clock_timestamp() where id=%s" in source
     assert "error=null,processed_at=now()" not in source
+
+
+# --- breaker 2026-12-01 -------------------------------------------------------
+
+
+def _settings(inbox):
+    return SimpleNamespace(**vars(inbox.settings), stride_max_file_mb=10, stride_import_max_attempts=3,
+                           stride_archive_dir=inbox.root / "archive", stride_error_dir=inbox.root / "error")
+
+
+def _fake_load(monkeypatch, status="pending"):
+    """process_file up to a successful load, with the database faked."""
+    loads = []
+
+    class Conn:
+        def execute(self, sql, *args):
+            return SimpleNamespace(fetchone=lambda: {"locked": True})
+
+    class Tx:
+        def __enter__(self):
+            return Conn()
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_import(conn, path, *args):
+        loads.append(path.read_bytes())
+        return None, SimpleNamespace(row_count=1, applied=1, unchanged=0, issues=[]), {}
+
+    monkeypatch.setattr(worker, "transaction", Tx)
+    monkeypatch.setattr(worker, "_start_attempt",
+                        lambda *a: {"id": 1, "status": status, "attempts": 1})
+    monkeypatch.setattr(worker, "_import", fake_import)
+    monkeypatch.setattr(worker, "replan_keap_since", lambda started_at: None)
+    return loads
+
+
+TRACE = SimpleNamespace(log=lambda *a, **k: None)
+
+
+@pytest.mark.parametrize("status", ["pending", "processed"])  # a new load, or the same file again
+def test_loaded_file_stays_in_the_inbox_until_it_settles(inbox, monkeypatch, status):
+    """Item 3: an upload paused 70 s was loaded half way and moved; the rest was lost."""
+    _fake_load(monkeypatch, status)
+    settings = _settings(inbox)
+    path = inbox.drop(GOOD)
+    assert worker.process_file(path, settings, TRACE) in {"processed", "duplicate"}
+    assert path.exists() and not settings.stride_archive_dir.exists()
+    # Not waiting: not loaded again, not in the waiting count, does not hold back newer files.
+    assert _ready(inbox) == []
+    assert worker.scan_inbox(inbox.settings).settling == 1
+    assert worker.scan_inbox(inbox.settings).exports == []
+    worker._archive_settled(settings, time.time() + worker.LOADED_SETTLE_SECONDS - 5)
+    assert path.exists()
+    worker._archive_settled(settings, time.time() + worker.LOADED_SETTLE_SECONDS + 5)
+    assert not path.exists()
+    assert [p.name for p in settings.stride_archive_dir.rglob("*.csv")] == [GOOD]
+    assert worker._loaded == {}
+
+
+def test_file_that_changes_after_loading_loads_again(inbox, monkeypatch):
+    loads = _fake_load(monkeypatch)
+    settings = _settings(inbox)
+    path = inbox.drop(GOOD, b"Id\n1\n")
+    worker.process_file(path, settings, TRACE)
+    with path.open("ab") as stream:  # the upload resumes
+        stream.write(b"2\n")
+    old = time.time() - 120
+    os.utime(path, (old, old + 1))
+    worker._archive_settled(settings, time.time() + worker.LOADED_SETTLE_SECONDS + 5)
+    assert path.exists()  # changed: never archived before it loads again
+    assert _ready(inbox) == [GOOD]
+    worker.process_file(path, settings, TRACE)
+    assert loads == [b"Id\n1\n", b"Id\n1\n2\n"]
+    assert worker.scan_inbox(inbox.settings).settling == 1
+
+
+def test_newer_file_loads_while_an_older_one_settles(inbox, monkeypatch):
+    _fake_load(monkeypatch)
+    settings = _settings(inbox)
+    worker.process_file(inbox.drop(GOOD), settings, TRACE)
+    newer = "patients_20261001110000.csv"
+    inbox.drop(newer)
+    assert _ready(inbox) == [newer]
+
+
+def test_settling_file_left_after_a_restart_simply_loads_again(inbox, monkeypatch):
+    _fake_load(monkeypatch)
+    worker.process_file(inbox.drop(GOOD), _settings(inbox), TRACE)
+    monkeypatch.setattr(worker, "_loaded", {})  # restart
+    assert _ready(inbox) == [GOOD]
+
+
+def test_young_file_cut_mid_row_waits_old_one_loads(inbox):
+    inbox.drop(GOOD, b"Id,Name\n1,Doe\n2,Sm")
+    assert _ready(inbox) == []
+    inbox.drop(GOOD, b"Id,Name\n1,Doe\n2,Sm", age_seconds=worker.LOADED_SETTLE_SECONDS + 5)
+    assert _ready(inbox) == [GOOD]  # a valid export without the final newline is not stuck
+
+
+def test_age_is_from_ctime_when_the_uploader_sets_an_old_mtime(inbox, monkeypatch):
+    """Item 1a: `put -p` with an old mtime skipped the 1-hour wait for an odd name."""
+    monkeypatch.setattr(worker, "_changed_at", REAL_CHANGED_AT)
+    inbox.drop("Patients_20261130210114.csv", age_seconds=86_400)
+    inbox.drop(GOOD, age_seconds=86_400)
+    assert _ready(inbox) == []  # just uploaded: ctime is now
+
+
+def test_future_mtime_counts_as_now(inbox, monkeypatch):
+    """Item 7c: a future mtime never loaded and showed -45203 waiting minutes."""
+    monkeypatch.setattr(worker, "_changed_at", REAL_CHANGED_AT)
+    path = inbox.drop(GOOD, age_seconds=-365 * 86_400)
+    assert worker._oldest_minutes([path.lstat()]) >= 0
+    assert [p.name for p in worker.ready_files(inbox.settings, time.time() + 120)] == [GOOD]
+
+
+def _tick_fakes(monkeypatch, settings, outcomes):
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(worker, "write_heartbeat", lambda *a, **k: True)
+    monkeypatch.setattr(worker, "_flush_refunds", lambda: None)
+    monkeypatch.setattr(worker, "_stop_requested", False)
+
+    class Conn:
+        def execute(self, sql, *args):
+            return SimpleNamespace(fetchone=lambda: {"locked": False})
+
+    class Tx:
+        def __enter__(self):
+            return Conn()
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(worker, "transaction", Tx)
+    seen = []
+
+    def process(path, *args):
+        seen.append(path.name)
+        outcome = outcomes[path.name]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(worker, "process_file", process)
+    return seen
+
+
+def test_one_bad_file_does_not_stop_the_others(inbox, monkeypatch):
+    """Items 7a/7b: an unexpected error on one file crashed every tick, forever."""
+    settings = _settings(inbox)
+    settings.stride_import_enabled = True
+    bad, good = "patients_20261001100000.csv", "patients_20261001110000.csv"
+    inbox.drop(bad)
+    inbox.drop(good)
+    seen = _tick_fakes(monkeypatch, settings, {bad: UnicodeEncodeError("utf-8", "x", 0, 1, "no"),
+                                               good: "processed"})
+    counts = worker.run_stride_import_tick()
+    assert seen == [bad, good]
+    assert counts["failed"] == 1 and counts["processed"] == 1
+    assert [p.name for p in settings.stride_error_dir.rglob("*.csv")] == [bad]
+
+
+def test_bad_file_that_cannot_be_moved_is_skipped(inbox, monkeypatch):
+    settings = _settings(inbox)
+    settings.stride_import_enabled = True
+    inbox.drop(GOOD)
+    _tick_fakes(monkeypatch, settings, {GOOD: ValueError("boom")})
+
+    def cannot_move(path, folder):
+        raise OSError("File name too long")
+
+    monkeypatch.setattr(worker, "_move", cannot_move)
+    assert worker.run_stride_import_tick()["skipped"] == 1
+
+
+def test_database_outage_on_a_file_still_stops_the_tick(inbox, monkeypatch):
+    settings = _settings(inbox)
+    settings.stride_import_enabled = True
+    inbox.drop(GOOD)
+    _tick_fakes(monkeypatch, settings, {GOOD: psycopg.OperationalError("connection refused")})
+    with pytest.raises(psycopg.OperationalError):
+        worker.run_stride_import_tick()
+    assert (inbox.folder / GOOD).exists()
+
+
+def test_invalid_utf8_name_is_saved_and_logged_safely(inbox, monkeypatch, caplog):
+    """Item 7a: `patients_\\xff\\xfe_...csv` raised UnicodeEncodeError when saved."""
+    name = os.fsdecode(b"patients_\xff\xfe_x.csv")
+    assert worker._safe_name(name) == "patients_\\xff\\xfe_x.csv"
+    saved = []
+
+    class Conn:
+        def execute(self, sql, params=None):
+            saved.append(params)
+            return SimpleNamespace(fetchone=lambda: {"id": 1, "timezone": "UTC"})
+
+    class Tx:
+        def __enter__(self):
+            return Conn()
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(worker, "transaction", Tx)
+    settings = SimpleNamespace(stride_practice_slug="x")
+    worker._reject_unregistered(settings, inbox.folder / name, "abc", 1, "unrecognized file name")
+    assert saved[-1][1].encode("utf-8") == b"patients_\\xff\\xfe_x.csv"
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        worker._log_skip_once("stride_file_name_unrecognized", name)
+    caplog.records[-1].details["file"].encode("utf-8")
+
+
+def test_copy_name_of_a_255_byte_file_stays_within_255_bytes(inbox):
+    """Item 7b: the second move needed `<stem>.1.csv`, too long, and every tick crashed."""
+    name = "p" * 251 + ".csv"
+    archive = inbox.root / "archive"
+    for _ in range(3):
+        worker._move(inbox.drop(name), archive)
+    names = sorted(p.name for p in archive.rglob("*.csv"))
+    assert len(names) == 3
+    assert all(len(os.fsencode(n)) <= 255 and n.endswith(".csv") for n in names)
+    assert worker._numbered("patients_1.csv", 2) == "patients_1.2.csv"

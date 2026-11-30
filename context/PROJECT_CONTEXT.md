@@ -3240,3 +3240,24 @@ From the SFTP review (`Reference/SFTP/sftp-test-2026-12-01/review.md`, items 3, 
   the database answers. Give-backs are a per-file counter. `stride_id` in issues: 1-9 digits, not an 8-digit
   date. Logged-once names bounded (500). Not done (notes): one read for checksum + import (review 5) and the
   cross-mount move race (review 6, fix = one parent mount).
+
+### 2026-12-01 — Stride import: breaker fixes (demo, built, not deployed)
+
+From the breaker run (`Reference/SFTP/sftp-test-2026-12-01/breaker.md`). Code: `stride_import_worker.py`,
+`services/stride_import.py`, `services/stride_sync_status.py`. No migration.
+
+- Item 3 (high): a loaded file stays in the inbox until unchanged (size, mtime_ns, inode) for
+  `LOADED_SETTLE_SECONDS` (10 min), then moves to archive; if it changes first it loads again (newer-wins).
+  Kept in memory (`_loaded`); after a restart the file loads again as a duplicate. Settling files are not
+  "waiting" (heartbeat `inbox_settling`) and never hold back newer files. A file younger than 10 min whose last
+  byte is not a newline waits (still uploading); after 10 min it loads anyway.
+- Items 7a/7b (high): per-file guard in the tick: an unexpected (non-database) error logs the type, records the
+  file as rejected and moves it to error (or skips it if it cannot be moved); the tick goes on. Names are saved
+  and logged with invalid UTF-8 bytes as `\xff` (`_safe_name`). `.N` copy names shorten the stem to 255 bytes.
+- Item 5b: an Id that is a whole number but not a record id (8-digit date, 10-digit phone, negative) is a row
+  issue `not a valid id: <column>`.
+- Items 1a/7c: file age is from `max(mtime, ctime)`; a future mtime is ignored, a future time counts as now.
+- Item 1b: unknown-name files get "A file with an unrecognized name was not loaded".
+- Item 3b: an issue keeps `stride_id` only for a row with the header's column count.
+- Tests: `test_stride_import_worker.py`, `test_stride_import.py`; `test_stride_import_integration.py` passes on a
+  local throwaway Postgres 16 (its fixture sets the settle time to 0 and ages files by mtime).

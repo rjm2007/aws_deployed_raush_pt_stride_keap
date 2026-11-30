@@ -156,3 +156,50 @@ def test_issue_keeps_only_a_numeric_record_id(cell, kept):
     result = ApplyResult()
     result.issue(5, cell, "not a whole number: Id")
     assert result.issues == [{"row": 5, "stride_id": kept, "reason": "not a whole number: Id"}]
+
+
+# --- breaker 2026-12-01 ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("cell", ["19800101", "2025550123", "01011980", "-5"])
+def test_date_or_phone_in_the_id_column_is_a_row_issue(cell):
+    """Item 5b: a birthday / phone in the patients Id loaded as the patient's Stride id."""
+    from zoneinfo import ZoneInfo
+
+    from rpt_agent.services.stride_import import ENTITIES, RowError, _parse_row
+
+    for action in ("Upsert", "Delete"):
+        row = {"Action": action, "Modified Date Time": "2026-01-01 10:00:00", "Id": cell}
+        with pytest.raises(RowError) as bad:
+            _parse_row(ENTITIES["patients"], row, ZoneInfo("America/New_York"))
+        assert str(bad.value) == "not a valid id: Id"
+
+
+def test_real_id_still_loads():
+    from zoneinfo import ZoneInfo
+
+    from rpt_agent.services.stride_import import ENTITIES, _parse_row
+
+    row = {"Action": "Delete", "Modified Date Time": "2026-01-01 10:00:00", "Id": "123456"}
+    assert _parse_row(ENTITIES["patients"], row, ZoneInfo("America/New_York"))[1]["stride_id"] == 123456
+
+
+def test_cut_off_row_keeps_no_id_in_its_issue():
+    """Item 3b: the cut last row stored "99", a fragment of its id."""
+    from rpt_agent.services.stride_import import issue_id
+
+    assert issue_id({"Id": "99", "Name": None}, "Id") is None
+    assert issue_id({"Id": "99", None: ["x"]}, "Id") is None
+    assert issue_id({"Id": "996000001", "Name": "x"}, "Id") == "996000001"
+
+
+@pytest.mark.parametrize(("entity", "status", "title"), [
+    ("unknown", "rejected", "A file with an unrecognized name was not loaded"),
+    ("patients", "rejected", "A patients file from Stride was not loaded"),
+    ("appointments", "retrying", "A appointments file is being retried"),
+])
+def test_dashboard_title_for_a_file(entity, status, title):
+    """Item 1b: "A unrecognized file file from Stride was not loaded"."""
+    from rpt_agent.services.stride_sync_status import file_alert_title
+
+    assert file_alert_title(entity, status) == title

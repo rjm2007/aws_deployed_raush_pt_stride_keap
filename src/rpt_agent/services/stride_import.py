@@ -75,6 +75,16 @@ def safe_record_id(value: Any) -> str | None:
     return text
 
 
+def issue_id(row: dict[str, Any], id_column: str) -> Any:
+    """The row's id for an issue, only from a row with the header's column count.
+
+    A cut-off last row (an upload that paused) kept "99" of its id (breaker 2026-12-01, item 3b).
+    """
+    if None in row or any(value is None for value in row.values()):
+        return None
+    return row.get(id_column)
+
+
 def _looks_like_date(digits: str) -> bool:
     if len(digits) != 8:
         return False
@@ -414,9 +424,13 @@ def _parse_row(spec: EntitySpec, row: dict[str, str], tz: ZoneInfo) -> tuple[str
     modified = _timestamp(row.get("Modified Date Time"), "Modified Date Time")
     if modified is None:
         raise RowError("missing Modified Date Time")
-    values: dict[str, Any] = {
-        "stride_id": _int(row.get(spec.id_column), spec.id_column), "stride_modified_at": modified,
-    }
+    stride_id = _int(row.get(spec.id_column), spec.id_column)
+    # A birthday or phone shifted into the id column is a whole number too: it loaded as the
+    # record's key, and a Delete shaped like it would tombstone a real record (breaker 2026-12-01,
+    # item 5b). Same rule as the ids kept in issues.
+    if stride_id is not None and safe_record_id(_text(row.get(spec.id_column))) is None:
+        raise RowError(_problem("not a valid id", spec.id_column))
+    values: dict[str, Any] = {"stride_id": stride_id, "stride_modified_at": modified}
     if action == "upsert":
         if values["stride_id"] is None:
             raise RowError(f"missing {spec.id_column}")
@@ -527,7 +541,7 @@ def apply_file(
                 try:
                     action, values = _parse_row(spec, row, tz)
                 except RowError as exc:
-                    result.issue(number, row.get(spec.id_column), str(exc))
+                    result.issue(number, issue_id(row, spec.id_column), str(exc))
                     continue
                 valid += 1
                 copy.write_row((valid, number, action, *(values.get(name) for name in stage_cols[3:])))

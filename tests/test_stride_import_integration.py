@@ -104,6 +104,11 @@ def env(tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     get_settings.cache_clear()
     get_pool.cache_clear()
+    # Tests age files with os.utime (mtime; ctime cannot be set) and expect a loaded file in
+    # archive after its tick; the settle wait and the ctime rule have unit tests.
+    monkeypatch.setattr(worker, "_changed_at", lambda info, now: min(info.st_mtime, now))
+    monkeypatch.setattr(worker, "LOADED_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(worker, "_loaded", {})
 
     class Env:
         db = conn

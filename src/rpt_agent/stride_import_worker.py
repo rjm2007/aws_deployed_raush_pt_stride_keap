@@ -5,6 +5,10 @@ temporary upload names ignored), oldest export first, and apply each one in a
 single database transaction, so a file lands completely or not at all. Files
 are streamed, never loaded whole, so memory stays flat for any size.
 
+A loaded file stays in the inbox until it has not changed for
+LOADED_SETTLE_SECONDS, then moves to archive; if it changes first (an upload
+that only paused), it loads again (newer-wins makes that safe).
+
 Only names shaped exactly `<type>_<YYYYMMDDHHMMSS>.csv` are picked up; any
 other name (an upload still in progress, whatever Stride calls it) is left
 alone and logged once. Symlinks, hard links and anything that is not a plain
@@ -71,6 +75,14 @@ UNRECOGNIZED_SETTLE_SECONDS = 3600
 # Names that are only ever an upload in progress (WinSCP, FileZilla, scripts) or a hidden file:
 # never moved, but counted in the heartbeat so a stuck upload is seen.
 TEMPORARY_SUFFIXES = (".part", ".partial", ".tmp", ".filepart", ".uploading")
+# An upload paused for 70 s under the final name was loaded half way and moved to archive; the
+# rest of the upload went into the moved file and was lost (breaker, 2026-12-01, item 3). So a
+# loaded file stays in the inbox until it has not changed (size, mtime, inode) for this long, and
+# loads again if it changes. A file younger than this whose last byte is not a newline is still
+# uploading; after this long it loads anyway (a valid export may lack the final newline).
+LOADED_SETTLE_SECONDS = 600
+# Longest file name the file system takes (bytes), for the `.N` copy names.
+NAME_MAX_BYTES = 255
 # Backoff after a database outage: poll interval doubled per failed tick, up to this. The
 # heartbeat is still written every HEARTBEAT_SECONDS while waiting, and the wait ends as soon as
 # the database answers.
@@ -91,6 +103,9 @@ LOGGED_NAMES_MAX = 500
 _log = logging.getLogger(__name__)
 # Unknown / unsafe names already logged by this process (log each once, not every minute).
 _logged_skips: OrderedDict[str, None] = OrderedDict()
+# Files loaded but still in the inbox: name -> (size, mtime_ns, inode) and when it loaded. In
+# memory only: after a restart a file still in the inbox loads again, which is harmless.
+_loaded: dict[str, tuple[tuple[int, int, int], float]] = {}
 # Attempts to give back (per import file id) that could not be saved while the database was down.
 _pending_refunds: Counter[int] = Counter()
 # Set by SIGTERM (docker stop, deploy). Inside an import it raises WorkerStopping so the
@@ -123,7 +138,49 @@ def _practice(conn, settings: Settings) -> dict[str, Any]:
     return practice
 
 
+def _safe_name(name: str) -> str:
+    """A file name that can always be logged and saved in Postgres.
+
+    SFTP allows any bytes; an invalid UTF-8 name crashed every tick with UnicodeEncodeError
+    (breaker, 2026-12-01, item 7a). Bad bytes become `\\xff`.
+    """
+    return os.fsencode(name).decode("utf-8", "backslashreplace")
+
+
+def _signature(info: os.stat_result) -> tuple[int, int, int]:
+    return (info.st_size, info.st_mtime_ns, info.st_ino)
+
+
+def _changed_at(info: os.stat_result, now: float) -> float:
+    """When the file last changed, by a clock the uploader cannot set.
+
+    The uploader sets mtime (`put -p`): an old one skipped the 1-hour wait, a future one hid the
+    file from the waiting alert (breaker, 2026-12-01, items 1a and 7c). ctime moves on every
+    upload, rename and setstat. A future mtime is ignored (else the file would stay "just
+    changed" until that date); a future ctime counts as now.
+    """
+    mtime = info.st_mtime if info.st_mtime <= now else info.st_ctime
+    return min(max(mtime, info.st_ctime), now)
+
+
+def _settling(name: str, info: os.stat_result) -> bool:
+    loaded = _loaded.get(name)
+    return loaded is not None and loaded[0] == _signature(info)
+
+
+def _ends_with_newline(path: Path, size: int) -> bool:
+    if size <= 0:
+        return False
+    try:
+        with _open_inbox_file(path) as stream:
+            stream.seek(size - 1)
+            return stream.read(1) == b"\n"
+    except (OSError, UnsafeInboxFile):
+        return False
+
+
 def _log_skip_once(event: str, name: str) -> None:
+    name = _safe_name(name)
     key = f"{event}:{name}"
     if key in _logged_skips:
         _logged_skips.move_to_end(key)
@@ -156,6 +213,7 @@ class InboxScan:
     exports: list[tuple[Path, os.stat_result]] = field(default_factory=list)  # known export names
     unrecognized: list[tuple[Path, os.stat_result]] = field(default_factory=list)  # error after 1 h
     temporary: list[os.stat_result] = field(default_factory=list)  # never moved
+    settling: int = 0  # loaded, unchanged since, waiting for archive: not "waiting"
     unsafe: int = 0  # symlinks, hard links, FIFOs, folders: never opened or moved
 
 
@@ -177,7 +235,10 @@ def scan_inbox(settings: Settings) -> InboxScan:
             scan.unsafe += 1
             _log_skip_once("stride_file_unsafe_skipped", name)
         elif _is_known_type(name):
-            scan.exports.append((path, info))
+            if _settling(name, info):
+                scan.settling += 1
+            else:
+                scan.exports.append((path, info))
         elif _is_temporary(name):
             scan.temporary.append(info)
         else:
@@ -190,9 +251,37 @@ def ready_files(settings: Settings, now: float | None = None) -> list[Path]:
     now = time.time() if now is None else now
     scan = scan_inbox(settings)
     unrecognized_settle = max(settings.stride_file_settle_seconds, UNRECOGNIZED_SETTLE_SECONDS)
-    files = [path for path, info in scan.exports if now - info.st_mtime >= settings.stride_file_settle_seconds]
-    files += [path for path, info in scan.unrecognized if now - info.st_mtime >= unrecognized_settle]
+    files = []
+    for path, info in scan.exports:
+        age = now - _changed_at(info, now)
+        if age < settings.stride_file_settle_seconds:
+            continue
+        if age < LOADED_SETTLE_SECONDS and not _ends_with_newline(path, info.st_size):
+            continue  # most likely cut mid-row: an upload that paused
+        files.append(path)
+    files += [path for path, info in scan.unrecognized if now - _changed_at(info, now) >= unrecognized_settle]
     return sorted(files, key=lambda path: file_sort_key(path.name))
+
+
+def _archive_settled(settings: Settings, now: float) -> None:
+    """Move loaded files that have not changed for LOADED_SETTLE_SECONDS to archive."""
+    for name, (signature, loaded_at) in list(_loaded.items()):
+        path = settings.stride_inbox_dir / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            del _loaded[name]
+            continue
+        except OSError:
+            continue
+        if _signature(info) != signature or now - loaded_at < LOADED_SETTLE_SECONDS:
+            continue  # changed: it is loaded again first (scan_inbox lists it as waiting)
+        del _loaded[name]
+        try:
+            _move(path, settings.stride_archive_dir)
+        except OSError:  # left in the inbox: it loads again (duplicate) and is retried
+            _log.warning("stride_file_not_moved", extra={"event": "stride_file_not_moved",
+                                                         "details": {"file": _safe_name(name)[:200]}})
 
 
 def _open_inbox_file(path: Path, **text_options: Any):
@@ -215,8 +304,9 @@ def _open_inbox_file(path: Path, **text_options: Any):
 
 
 def _oldest_minutes(infos: list[os.stat_result]) -> float:
-    oldest = min((info.st_mtime for info in infos), default=None)
-    return round((time.time() - oldest) / 60, 1) if oldest else 0
+    now = time.time()
+    oldest = min((_changed_at(info, now) for info in infos), default=None)
+    return round((now - oldest) / 60, 1) if oldest else 0
 
 
 def write_heartbeat(settings: Settings, **details: Any) -> bool:
@@ -232,6 +322,7 @@ def write_heartbeat(settings: Settings, **details: Any) -> bool:
         "enabled": settings.stride_import_enabled,
         "inbox_waiting": len(scan.exports),
         "oldest_waiting_minutes": _oldest_minutes([info for _, info in scan.exports]),
+        "inbox_settling": scan.settling,
         # Odd names and links, so the dashboard can show them (they never load silently).
         "inbox_unrecognized": len(scan.unrecognized),
         "oldest_unrecognized_minutes": _oldest_minutes([info for _, info in scan.unrecognized]),
@@ -291,11 +382,27 @@ def _move(path: Path, folder: Path) -> Path | None:
     target = target_dir / path.name
     counter = 1
     while target.exists():
-        target = target_dir / f"{path.stem}.{counter}{path.suffix}"
+        target = target_dir / _numbered(path.name, counter)
         counter += 1
     # A rename when inbox and archive share a disk; otherwise copy then delete.
     shutil.move(str(path), str(target))
     return target
+
+
+def _numbered(name: str, counter: int) -> str:
+    """`<stem>.<counter><suffix>`, the stem shortened so the name fits NAME_MAX_BYTES.
+
+    A 255-byte name uploaded twice could not be moved (`OSError`) and stopped every tick
+    (breaker, 2026-12-01, item 7b).
+    """
+    raw = os.fsencode(name)
+    stem, dot, ext = raw.rpartition(b".")
+    if not dot or not stem or len(ext) > 16:
+        stem, ext = raw, b""
+    else:
+        ext = b"." + ext
+    tag = f".{counter}".encode()
+    return os.fsdecode(stem[: NAME_MAX_BYTES - len(tag) - len(ext)] + tag + ext)
 
 
 def _start_attempt(
@@ -316,7 +423,7 @@ def _start_attempt(
             " then 0 else 1 end,"
             "status=case when stride_import_files.status='processed' then 'processed' else 'pending' end,"
             "started_at=now() returning id,status,attempts",
-            (practice["id"], name, entity, exported_at, sha256, size),
+            (practice["id"], _safe_name(name), entity, exported_at, sha256, size),
         ).fetchone()
 
 
@@ -375,16 +482,18 @@ def _finish(file_id: int, status: str, error: str | None) -> None:
         )
 
 
-def _reject_unregistered(settings: Settings, path: Path, sha256: str, size: int, reason: str) -> None:
+def _reject_unregistered(
+    settings: Settings, path: Path, sha256: str, size: int, reason: str, entity: str = "unknown"
+) -> None:
     """A file we cannot even name gets a record so the dashboard can show it."""
     with transaction() as conn:
         practice = _practice(conn, settings)
         conn.execute(
             "insert into stride_import_files(practice_id,file_name,entity,sha256,size_bytes,status,attempts,"
-            "error,started_at,processed_at) values(%s,%s,'unknown',%s,%s,'rejected',1,%s,now(),now()) "
+            "error,started_at,processed_at) values(%s,%s,%s,%s,%s,'rejected',1,%s,now(),now()) "
             "on conflict(file_name,sha256) do update set status='rejected',error=excluded.error,"
             "attempts=stride_import_files.attempts+1,processed_at=now()",
-            (practice["id"], path.name, sha256, size, reason[:500]),
+            (practice["id"], _safe_name(path.name), entity, sha256, size, reason[:500]),
         )
 
 
@@ -459,7 +568,7 @@ def _count_failure(path: Path, settings: Settings, trace: WorkflowTrace, attempt
         _finish(attempt["id"], "rejected" if final else "retrying", error)
     except Exception:  # noqa: BLE001 - database down after all; the attempt is already counted
         _log.warning("stride_file_status_not_saved", extra={"event": "stride_file_status_not_saved"})
-    trace.log("stride_file_failed", logging.ERROR, file=path.name, attempts=attempt["attempts"],
+    trace.log("stride_file_failed", logging.ERROR, file=_safe_name(path.name), attempts=attempt["attempts"],
               error_category=type(exc).__name__)
     if final:
         _move(path, settings.stride_error_dir)
@@ -471,6 +580,7 @@ def process_file(
     path: Path, settings: Settings, trace: WorkflowTrace, counts: dict[str, int] | None = None
 ) -> str:
     global _in_import
+    name = _safe_name(path.name)
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -483,7 +593,7 @@ def process_file(
         reason = f"file is larger than {settings.stride_max_file_mb} MB"
         _reject_unregistered(settings, path, f"size:{size}", size, reason)
         _move(path, settings.stride_error_dir)
-        trace.log("stride_file_rejected", logging.WARNING, file=path.name, reason=reason)
+        trace.log("stride_file_rejected", logging.WARNING, file=name, reason=reason)
         return "rejected"
     try:
         sha256, encoding = _scan(path)
@@ -497,12 +607,12 @@ def process_file(
     except StrideFileError as exc:
         _reject_unregistered(settings, path, sha256, size, str(exc))
         _move(path, settings.stride_error_dir)
-        trace.log("stride_file_rejected", logging.WARNING, file=path.name, reason=str(exc))
+        trace.log("stride_file_rejected", logging.WARNING, file=name, reason=str(exc))
         return "rejected"
 
     attempt = _start_attempt(settings, path.name, entity, exported_at, sha256, size)
     if attempt["status"] == "processed":
-        _move(path, settings.stride_archive_dir)
+        _remember_loaded(path, info)
         return "duplicate"
     if attempt["attempts"] > settings.stride_import_max_attempts:
         _finish(attempt["id"], "rejected", "gave up after repeated failures")
@@ -510,7 +620,7 @@ def process_file(
         return "failed"
 
     def progress(rows: int) -> None:
-        write_heartbeat(settings, state="importing", current_file=path.name, rows_read=rows)
+        write_heartbeat(settings, state="importing", current_file=name, rows_read=rows)
 
     started_at = None
     locked = False
@@ -536,7 +646,7 @@ def process_file(
         # Retrying cannot fix a missing column or a file full of bad rows: park it.
         _finish(attempt["id"], "rejected", str(exc))
         _move(path, settings.stride_error_dir)
-        trace.log("stride_file_rejected", logging.WARNING, file=path.name, reason=str(exc))
+        trace.log("stride_file_rejected", logging.WARNING, file=name, reason=str(exc))
         return "rejected"
     except BaseException as exc:
         if not is_transient(exc):
@@ -549,7 +659,7 @@ def process_file(
         reason = "import interrupted: worker stopping" if stopping else (
             f"import interrupted: {type(exc).__name__} (database unavailable, not counted)")
         _refund_attempt(attempt["id"], reason)
-        trace.log("stride_file_interrupted", logging.ERROR, file=path.name,
+        trace.log("stride_file_interrupted", logging.ERROR, file=name,
                   error_category=type(exc).__name__)
         if stopping:
             raise
@@ -562,15 +672,48 @@ def process_file(
     replan_keap_since(started_at)
     trace.log(
         "stride_file_processed",
-        file=path.name,
+        file=name,
         entity=entity,
         rows=result.row_count,
         applied=result.applied,
         unchanged=result.unchanged,
         issues=len(result.issues),
     )
-    _move(path, settings.stride_archive_dir)
+    _remember_loaded(path, info)
     return "processed"
+
+
+def _remember_loaded(path: Path, info: os.stat_result) -> None:
+    """Keep a loaded file in the inbox until it settles (_archive_settled), by its state before
+    the load: a file still growing during the load counts as changed and loads again."""
+    _loaded[path.name] = (_signature(info), time.time())
+
+
+def _park_crashed(path: Path, settings: Settings, trace: WorkflowTrace, exc: Exception) -> str:
+    """An unexpected error on one file: log it, park it in error, let the tick go on.
+
+    Without this, one odd file (invalid UTF-8 name, name too long to move) crashed every tick
+    and every later file waited forever (breaker, 2026-12-01, items 7a and 7b).
+    """
+    name = _safe_name(path.name)
+    # Type only: an error message can quote patient values.
+    trace.log("stride_file_crashed", logging.ERROR, file=name, error_category=type(exc).__name__)
+    match = EXPORT_NAME.match(path.name)
+    entity = match["entity"] if match and match["entity"] in ENTITY_ORDER else "unknown"
+    try:
+        size = path.lstat().st_size
+        _reject_unregistered(settings, path, f"error:{size}", size,
+                             f"unexpected error: {type(exc).__name__}", entity)
+    except Exception:  # noqa: BLE001 - the record is for the dashboard only
+        _log.warning("stride_file_status_not_saved", extra={"event": "stride_file_status_not_saved"})
+    try:
+        if _move(path, settings.stride_error_dir) is None:
+            return "skipped"
+    except OSError:
+        _log.warning("stride_file_not_moved", extra={"event": "stride_file_not_moved",
+                                                     "details": {"file": name[:200]}})
+        return "skipped"
+    return "failed"
 
 
 def run_stride_import_tick(now: float | None = None) -> dict[str, int]:
@@ -585,11 +728,17 @@ def run_stride_import_tick(now: float | None = None) -> dict[str, int]:
     for path in ready_files(settings, now):
         if _stop_requested:
             break
-        outcome = process_file(path, settings, trace, counts)
+        try:
+            outcome = process_file(path, settings, trace, counts)
+        except Exception as exc:
+            if is_transient(exc):
+                raise  # the database is down: nothing to do with this file
+            outcome = _park_crashed(path, settings, trace, exc)
         counts[outcome] = counts.get(outcome, 0) + 1
         if outcome in {"retry", "locked", "waiting"}:
             # Strict order: later exports wait until this one lands or is parked.
             break
+    _archive_settled(settings, time.time() if now is None else now)
     reconciled_at = None
     with transaction() as conn:
         if conn.execute(LOCK_SQL).fetchone()["locked"]:
