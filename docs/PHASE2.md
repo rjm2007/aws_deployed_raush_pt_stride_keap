@@ -22,7 +22,7 @@ Stride ──SFTP──> /srv/sftp/stride/incoming  (EC2, chrooted user "stride"
                          │  every 60 s
                          ▼
                  stride-worker (new container)
-                   1. pick finished files (unchanged 60 s; temp names ignored), oldest first
+                   1. pick finished files (unchanged 60 s; only export names, plain files), oldest first
                    2. load each file in ONE database transaction (all or nothing)
                    3. move it to /srv/stride/archive (loaded) or /srv/stride/error (not loadable)
                    4. link Stride patients to our leads; mark booked / flag cancellations
@@ -36,6 +36,21 @@ Files: `<type>_<YYYYMMDDHHMMSS>.csv`, types `patients`, `patient_cases`, `appoin
 `locations`, `notes`, `patient_insurances`, `payers`, `providers`. Every row has
 `Action = Upsert | Delete` and a `Modified Date Time`.
 
+Picking files up (2026-12-01, review items 4 and 7):
+
+- `<type>_<YYYYMMDDHHMMSS>.csv` (`.csv` in any case, known type) loads after 60 s untouched.
+- Any other name (`Testappointments_<stamp>.csv` like Stride's sample, `visits_<stamp>.csv`, `.inprogress`)
+  waits 1 hour untouched, so a temporary upload name is never taken mid-upload, then goes to error as
+  "unrecognized file name" (dashboard alert). While it waits the dashboard shows "file(s) with a name we do
+  not recognize". Logged once by name (`stride_file_name_unrecognized`).
+- Upload-in-progress names (`.part`, `.partial`, `.tmp`, `.filepart`, `.uploading`) and hidden `.` names are
+  never moved; the dashboard warns when one is older than 1 hour ("An upload from Stride looks stuck").
+- Symlinks, hard links (a file with more than one link), FIFOs and folders are skipped: never opened, never
+  moved, logged once by name (`stride_file_unsafe_skipped`), counted on the dashboard ("not plain files").
+  Files are opened with `O_NOFOLLOW` and re-checked after opening, and checked again before a move.
+- Heartbeat fields: `inbox_waiting`, `inbox_unrecognized`, `inbox_temporary`, `inbox_unsafe` and the oldest
+  age of each. Names logged once are kept in a bounded list (500).
+
 ## 3. Rules the import follows
 
 | Situation | What happens |
@@ -48,13 +63,19 @@ Files: `<type>_<YYYYMMDDHHMMSS>.csv`, types `patients`, `patient_cases`, `appoin
 | Delete | Row kept, `deleted_at` set (tombstone). Keap is never told to delete |
 | Appointment Delete with no Appointment Id | Matched by case + local start time (Stride allows one appointment per case per start), narrowed by type/clinician/location. 0 or 2+ matches → reported, never guessed |
 | Child before parent (appointment before its patient) | Kept; no foreign keys between stride tables |
-| Bad row (bad date, wrong column count, no id) | Skipped and reported (row number + reason, no patient data) |
+| Bad row (bad date, wrong column count, no id) | Skipped and reported: row number, kind of problem and column (`invalid date: Date Of Birth`); never the cell's value. `stride_id` only if the Id cell is 1-9 digits and not an 8-digit date (real ids are 6 digits; 2026-12-01) |
 | More than 1% bad rows | Whole file rejected → error folder ⚠️ see open decision 1 |
-| Missing required column, unreadable, unknown name | Whole file rejected → error folder |
+| Missing required column, unreadable, unknown type | Whole file rejected → error folder |
+| Other file name | Error folder after 1 hour untouched (see above); upload-in-progress names never moved |
+| Symlink, hard link, special file | Left alone in the inbox, shown on the dashboard |
 | File over `STRIDE_MAX_FILE_MB` (2 GB) | Rejected unread |
-| Database/network failure | Nothing saved, file stays, retried; after 3 attempts → error folder |
+| Database outage mid-file (connection lost, restart, deadlock: SQLSTATE classes 08/40/57/58, 55P03) | Nothing saved, file stays, attempt given back (never counts), retried forever; after 2+ failed ticks the worker waits longer (poll x2, up to 15 min) but writes a heartbeat (`waiting_for_database`) every minute and retries as soon as the database answers. If the database is still down, the give-back (a count per file) waits in memory for the next tick (2026-12-01) |
+| Disk full / out of memory / temp_file_limit (class 53) | Counts as an attempt: after 3 → error folder with an alert. A file that fills the disk must not refill it (and block calls/texts writes) at every retry; move it back to the inbox once there is room |
+| Worker stopped mid-file (deploy, `docker stop`: SIGTERM) | Query cancelled, rolled back, attempt given back, worker exits; the file is imported after the restart |
+| Another importer holds the lock | Attempt given back |
+| Crash while reading the file (any other error) | Nothing saved, file stays, retried; after 3 such crashes → error folder |
 | A file is being retried | Later files wait behind it (strict order) |
-| Importer killed mid-file (e.g. out of memory) | The attempt was recorded before work started, so it still counts |
+| Importer killed mid-file without warning (SIGKILL, out of memory) | The attempt was recorded before work started, so it still counts (a poison file cannot block the queue) |
 | Very large file | Streamed: memory stays ~50 MB. 1,000,000 rows (228 MB) loaded in 34 s locally |
 | New column added by Stride | Stored automatically in `raw` |
 

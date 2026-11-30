@@ -252,8 +252,27 @@ def test_a_few_bad_rows_are_skipped_and_reported_without_patient_data(env):
     f = env.one("select status,applied_count,issue_count,issues from stride_import_files "
                 "where practice_id=%s", env.practice_id)
     assert (f["status"], f["applied_count"], f["issue_count"]) == ("processed", 200, 2)
-    assert {i["reason"] for i in f["issues"]} == {"invalid date", "Action must be Upsert or Delete"}
+    assert {i["reason"] for i in f["issues"]} == {"invalid date: Date Of Birth", "Action must be Upsert or Delete"}
     assert "P1" not in str(f["issues"])
+
+
+def test_shifted_cells_never_put_patient_data_in_issues(env):
+    """Review 2026-12-01 item 8: the bad cell's value went into the reason and the raw Id cell
+    into stride_id, so a shifted name or phone showed on the dashboard."""
+    bad = [patient("Doe", first="Jane"), patient("103", dob="(555) 201-7777")]
+    env.drop("patients_20261001100000.csv", csv_bytes(PATIENT_HEADER, [*_good_patients(200), *bad]))
+    env.drop("appointments_20261001100000.csv", csv_bytes(APPOINTMENT_HEADER, [
+        appointment("9001", "Jane Doe", "7001", "2026-07-15"),
+        appointment("9002", "101", "7001", "2026-07-15", start="(555) 201-7777")]))
+    env.tick()
+    issues = [i for f in env.db.execute("select issues from stride_import_files where practice_id=%s "
+                                        "order by file_name", (env.practice_id,)) for i in f["issues"]]
+    assert sorted(i["reason"] for i in issues) == [
+        "invalid date: Date Of Birth", "invalid time: Start Time", "not a whole number: Id",
+        "not a whole number: Patient Id"]
+    assert sorted(str(i["stride_id"]) for i in issues) == ["103", "9001", "9002", "None"]
+    for value in ("Doe", "Jane", "555", "201-7777"):
+        assert value not in str(issues)
 
 
 def test_one_bad_row_in_a_small_delta_file_does_not_reject_it(env):
@@ -302,12 +321,57 @@ def test_missing_column_sends_the_file_to_error(env):
     assert f["status"] == "rejected" and "Date Of Birth" in f["error"]
 
 
-def test_unknown_file_name_goes_to_error_and_is_recorded(env):
-    env.drop("perform_demo_patients (1).csv", csv_bytes(PATIENT_HEADER, [patient("101")]))
+def test_upper_case_extension_loads(env):
+    env.drop("patients_20261001100000.CSV", csv_bytes(PATIENT_HEADER, [patient("101")]))
+    assert env.tick()["processed"] == 1
+    assert env.files("archive") == ["patients_20261001100000.CSV"]
+
+
+@pytest.mark.parametrize("name", ["Testappointments_20261106152511.csv", "visits_20261001100000.csv",
+                                  "patients_20261001100000.csv.inprogress"])
+def test_other_names_are_shown_then_go_to_error_after_an_hour(env, name):
+    """Never moved mid-upload (review item 4), never left unseen (review of the fixes, 2026-12-01):
+    Stride's own sample export was named Testappointments_<stamp>.csv."""
+    env.drop(name, csv_bytes(PATIENT_HEADER, [patient("101")]), age_seconds=600)
+    assert "rejected" not in env.tick()
+    assert env.files("incoming") == [name] and not env.files("error")
+    beat = env.one("select details from service_heartbeats where service='stride-worker'")["details"]
+    assert (beat["inbox_waiting"], beat["inbox_unrecognized"]) == (0, 1)
+    assert "1 file(s) with a name we do not recognize" in [t for _, t in _titles(_status(env))]
+    env.drop(name, csv_bytes(PATIENT_HEADER, [patient("101")]), age_seconds=3700)
     assert env.tick()["rejected"] == 1
-    assert env.files("error") == ["perform_demo_patients (1).csv"]
-    assert env.one("select status,entity from stride_import_files where practice_id=%s",
-                   env.practice_id) == {"status": "rejected", "entity": "unknown"}
+    assert env.files("error") == [name]
+    assert env.one("select status,entity,error from stride_import_files where practice_id=%s",
+                   env.practice_id) == {"status": "rejected", "entity": "unknown",
+                                        "error": "unrecognized file name"}
+    assert any("was not loaded" in t for _, t in _titles(_status(env)))
+
+
+def test_stuck_upload_is_never_moved_but_is_shown(env):
+    env.drop("patients_20261001100000.csv.part", csv_bytes(PATIENT_HEADER, [patient("101")]),
+             age_seconds=86_400)
+    counts = env.tick()
+    assert "rejected" not in counts and "processed" not in counts
+    assert env.files("incoming") == ["patients_20261001100000.csv.part"] and not env.files("error")
+    assert "An upload from Stride looks stuck" in [t for _, t in _titles(_status(env))]
+
+
+def test_symlink_and_hard_link_in_the_inbox_are_never_read_or_moved(env, tmp_path, monkeypatch):
+    """Review 2026-12-01 item 7: the importer (root) followed a link named like an export."""
+    monkeypatch.setattr(worker, "_logged_skips", worker.OrderedDict())
+    outside = tmp_path / "outside.csv"
+    outside.write_bytes(csv_bytes(PATIENT_HEADER, [patient("101")]))
+    inbox = env.drop("patients_20261001090000.csv", b"").parent
+    (inbox / "patients_20261001090000.csv").unlink()
+    (inbox / "patients_20261001100000.csv").symlink_to(outside)
+    os.link(outside, inbox / "patients_20261001110000.csv")
+    counts = env.tick()
+    assert "processed" not in counts and "rejected" not in counts
+    assert env.one("select count(*) n from stride_import_files where practice_id=%s", env.practice_id)["n"] == 0
+    assert sorted(p.name for p in inbox.iterdir()) == [
+        "patients_20261001100000.csv", "patients_20261001110000.csv"]
+    assert outside.exists() and not env.files("error") and not env.files("archive")
+    assert "2 item(s) in the Stride folder are not plain files" in [t for _, t in _titles(_status(env))]
 
 
 def test_file_over_the_size_limit_is_not_read(env, monkeypatch):
@@ -340,7 +404,7 @@ def _crash_after_writing(monkeypatch):
 
     def crash(conn, *args, **kwargs):
         real_apply(conn, *args, **kwargs)
-        raise ConnectionError("database went away")
+        raise RuntimeError("crashed while reading the file")
 
     monkeypatch.setattr(worker, "apply_file", crash)
     return real_apply
@@ -358,7 +422,107 @@ def test_crash_mid_file_saves_nothing_and_retries_then_parks(env, monkeypatch):
     assert env.tick()["failed"] == 1  # third attempt
     assert env.files("error") == ["patients_20261001100000.csv"]
     f = env.one("select status,attempts,error from stride_import_files where practice_id=%s", env.practice_id)
-    assert (f["status"], f["attempts"], f["error"]) == ("rejected", 3, "import failed: ConnectionError")
+    assert (f["status"], f["attempts"], f["error"]) == ("rejected", 3, "import failed: RuntimeError")
+
+
+def _fail_mid_file(monkeypatch, exc):
+    real_apply = worker.apply_file
+
+    def fail(conn, *args, **kwargs):
+        real_apply(conn, *args, **kwargs)
+        raise exc
+
+    monkeypatch.setattr(worker, "apply_file", fail)
+    return real_apply
+
+
+def test_database_outages_never_send_a_good_file_to_error(env, monkeypatch):
+    """Review 2026-12-01 item 3: three database restarts during a load parked a good file."""
+    env.drop("patients_20261001100000.csv", csv_bytes(PATIENT_HEADER, [patient("101")]))
+    env.drop("patients_20261001110000.csv", csv_bytes(PATIENT_HEADER, [
+        patient("101", mobile="(555) 201-9999", modified="2026-10-01 11:00:00")]))
+    real_apply = _fail_mid_file(monkeypatch, psycopg.errors.AdminShutdown())
+    for _ in range(get_settings().stride_import_max_attempts + 2):
+        assert env.tick()["waiting"] == 1
+    assert not env.files("error")
+    assert sorted(env.files("incoming")) == ["patients_20261001100000.csv", "patients_20261001110000.csv"]
+    f = env.one("select status,attempts,error from stride_import_files where practice_id=%s", env.practice_id)
+    assert (f["status"], f["attempts"]) == ("retrying", 0)
+    assert f["error"] == "import interrupted: AdminShutdown (database unavailable, not counted)"
+    monkeypatch.setattr(worker, "apply_file", real_apply)
+    assert env.tick()["processed"] == 2
+    assert env.one("select mobile_phone from stride_patients where practice_id=%s",
+                   env.practice_id)["mobile_phone"] == "+15552019999"
+
+
+def test_a_file_that_fills_the_disk_is_parked_not_retried_forever(env, monkeypatch):
+    """Review of the fixes (2026-12-01): class 53 refilled the disk at every retry, never parked."""
+    env.drop("patients_20261001100000.csv", csv_bytes(PATIENT_HEADER, [patient("101")]))
+    _fail_mid_file(monkeypatch, psycopg.errors.DiskFull())
+    assert env.tick()["retry"] == 1
+    env.tick()
+    assert env.tick()["failed"] == 1
+    assert env.files("error") == ["patients_20261001100000.csv"]
+    f = env.one("select status,attempts,error from stride_import_files where practice_id=%s", env.practice_id)
+    assert (f["status"], f["attempts"], f["error"]) == ("rejected", 3, "import failed: DiskFull")
+
+
+def test_refund_waits_while_the_database_is_down(env, monkeypatch):
+    env.drop("patients_20261001100000.csv", csv_bytes(PATIENT_HEADER, [patient("101")]))
+    monkeypatch.setattr(worker, "_pending_refunds", worker.Counter())
+    down = {"now": False}
+    real_transaction = worker.transaction
+
+    def transaction():
+        if down["now"]:
+            raise psycopg.OperationalError("connection refused")
+        return real_transaction()
+
+    def outage(*args, **kwargs):
+        down["now"] = True
+        raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    real_apply = worker.apply_file
+    monkeypatch.setattr(worker, "transaction", transaction)
+    monkeypatch.setattr(worker, "apply_file", outage)
+    with pytest.raises(psycopg.OperationalError):
+        env.tick()  # the end-of-tick reconcile also finds the database down
+    assert worker._pending_refunds
+    down["now"] = False
+    monkeypatch.setattr(worker, "apply_file", real_apply)
+    assert env.tick()["processed"] == 1
+    assert env.one("select attempts from stride_import_files where practice_id=%s",
+                   env.practice_id)["attempts"] == 1
+    assert not worker._pending_refunds
+
+
+def test_stopping_the_worker_mid_file_does_not_count_an_attempt(env, monkeypatch):
+    env.drop("patients_20261001100000.csv", csv_bytes(PATIENT_HEADER, [patient("101")]))
+    real_apply = _fail_mid_file(monkeypatch, worker.WorkerStopping())
+    for _ in range(get_settings().stride_import_max_attempts + 1):
+        with pytest.raises(worker.WorkerStopping):
+            env.tick()
+    assert env.one("select count(*) n from stride_patients where practice_id=%s", env.practice_id)["n"] == 0
+    f = env.one("select status,attempts,error from stride_import_files where practice_id=%s", env.practice_id)
+    assert (f["status"], f["attempts"], f["error"]) == ("retrying", 0, "import interrupted: worker stopping")
+    assert env.files("incoming") == ["patients_20261001100000.csv"]
+    monkeypatch.setattr(worker, "apply_file", real_apply)
+    assert env.tick()["processed"] == 1
+
+
+def test_another_importer_running_does_not_count_an_attempt(env):
+    env.drop("patients_20261001100000.csv", csv_bytes(PATIENT_HEADER, [patient("101")]))
+    other = psycopg.connect(os.environ["TEST_DATABASE_URL"], row_factory=dict_row)
+    try:
+        other.execute(worker.LOCK_SQL)  # held until rollback
+        for _ in range(get_settings().stride_import_max_attempts + 1):
+            assert env.tick()["locked"] == 1
+        assert env.one("select attempts from stride_import_files where practice_id=%s",
+                       env.practice_id)["attempts"] == 0
+    finally:
+        other.rollback()
+        other.close()
+    assert env.tick()["processed"] == 1
 
 
 def test_a_failing_file_holds_back_later_files(env, monkeypatch):

@@ -16,6 +16,8 @@ from .lead_status import _window_for
 
 HEARTBEAT_STALE_MINUTES = 5
 FILE_WAITING_MINUTES = 15
+# An upload-in-progress name (.part, .tmp, hidden) this old is a stuck or abandoned upload.
+TEMPORARY_STUCK_MINUTES = 60
 QUIET_MINUTES = 30  # Stride is expected every ~5 minutes during clinic hours
 DISK_WARNING_PERCENT = 20
 DISK_PROBLEM_PERCENT = 10
@@ -146,6 +148,11 @@ def stride_sync_status(conn, practice_id: int, now: datetime | None = None) -> d
         "current_file": details.get("current_file"),
         "rows_read": details.get("rows_read"),
         "files_waiting": details.get("inbox_waiting", 0),
+        # 2026-12-01: names we do not import yet (sent to error after an hour), uploads still in
+        # progress, and links / special files that are never read.
+        "files_unrecognized": details.get("inbox_unrecognized", 0),
+        "files_uploading": details.get("inbox_temporary", 0),
+        "files_unsafe": details.get("inbox_unsafe", 0),
         "disk_free_percent": details.get("disk_free_percent"),
     }
     if not beat:
@@ -160,6 +167,9 @@ def stride_sync_status(conn, practice_id: int, now: datetime | None = None) -> d
         if details.get("enabled") is False:
             alerts.append(_alert("warning", "The Stride import is switched off",
                                  "Files from Stride are kept but not loaded until it is switched on."))
+    if service["running"] and service["state"] == "waiting_for_database":
+        alerts.append(_alert("warning", "The Stride import is waiting for the database",
+                             "The database did not answer. Files wait safely and load once it answers."))
     if service["running"] and service["state"] == "importing":
         rows = service["rows_read"] or 0
         alerts.append(_alert("info", "A large file is loading",
@@ -168,6 +178,17 @@ def stride_sync_status(conn, practice_id: int, now: datetime | None = None) -> d
     if beat and service["files_waiting"] and waiting_minutes > FILE_WAITING_MINUTES:
         alerts.append(_alert("warning", f"{service['files_waiting']} file(s) waiting to be loaded",
                              f"The oldest has been waiting about {round(waiting_minutes)} minutes."))
+    if beat and service["files_unrecognized"]:
+        alerts.append(_alert("warning", f"{service['files_unrecognized']} file(s) with a name we do not recognize",
+                             "Stride files are named like patients_20260101120000.csv. Unless renamed, "
+                             "these go to the error folder after an hour."))
+    if beat and service["files_uploading"] and (details.get("oldest_temporary_minutes") or 0) > (
+            TEMPORARY_STUCK_MINUTES):
+        alerts.append(_alert("warning", "An upload from Stride looks stuck",
+                             "A file has been uploading for over an hour and is not loaded until it finishes."))
+    if beat and service["files_unsafe"]:
+        alerts.append(_alert("warning", f"{service['files_unsafe']} item(s) in the Stride folder are not plain files",
+                             "Links and special files are never loaded. Please check the SFTP folder."))
     for row in problem_files:
         label = FILE_LABELS.get(row["entity"], "Stride")
         if row["status"] == "rejected":

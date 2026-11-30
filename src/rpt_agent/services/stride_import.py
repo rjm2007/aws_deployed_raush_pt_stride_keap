@@ -18,7 +18,11 @@ from datetime import UTC, date, datetime
 from typing import Any, TextIO
 from zoneinfo import ZoneInfo
 
-FILE_NAME = re.compile(r"^(?P<entity>[a-z_]+)_(?P<stamp>\d{14})\.csv$")
+# `.csv` in any case: a `.CSV` export must load, not sit unseen (review of the fixes, 2026-12-01).
+FILE_NAME = re.compile(r"^(?P<entity>[a-z_]+)_(?P<stamp>\d{14})\.(?i:csv)$")
+# Real Stride ids are 6 digits (sample export 2026-04-09). Up to 9 leaves room; a 10-digit phone
+# never passes, and an 8-digit date (19800101 / 01011980) is dropped in safe_record_id.
+RECORD_ID = re.compile(r"[0-9]{1,9}")
 
 # Parents before children, so a file set that arrives together reads naturally.
 ENTITY_ORDER = (
@@ -57,8 +61,31 @@ class ApplyResult:
     unclear_delete_patients: set[int] = field(default_factory=set)
 
     def issue(self, row_number: int, stride_id: Any, reason: str) -> None:
-        # PHI-free on purpose: this lands in the database and the logs.
-        self.issues.append({"row": row_number, "stride_id": stride_id, "reason": reason[:200]})
+        # PHI-free on purpose: this lands in the database, the logs and the dashboard. Only a
+        # plain numeric record id is kept: with shifted columns the id cell can hold a name,
+        # phone or birthday (review 2026-12-01).
+        self.issues.append({"row": row_number, "stride_id": safe_record_id(stride_id), "reason": reason[:200]})
+
+
+def safe_record_id(value: Any) -> str | None:
+    """A Stride record id only if it really is one (digits); anything else is dropped."""
+    text = str(value).strip() if value is not None else ""
+    if not RECORD_ID.fullmatch(text) or _looks_like_date(text):
+        return None
+    return text
+
+
+def _looks_like_date(digits: str) -> bool:
+    if len(digits) != 8:
+        return False
+    for pattern in ("%Y%m%d", "%m%d%Y", "%d%m%Y"):
+        try:
+            parsed = datetime.strptime(digits, pattern)  # noqa: DTZ007 - shape check only
+        except ValueError:
+            continue
+        if 1900 <= parsed.year <= 2100:
+            return True
+    return False
 
 
 def parse_file_name(name: str) -> tuple[str, datetime]:
@@ -88,14 +115,20 @@ def _text(value: str | None) -> str | None:
     return text or None
 
 
-def _int(value: str | None) -> int | None:
+# Row problems name the column and the kind of problem, never the cell's value: a bad cell is
+# often a shifted name, phone or birthday (review 2026-12-01, item 8).
+def _problem(kind: str, column: str | None) -> str:
+    return f"{kind}: {column}" if column else kind
+
+
+def _int(value: str | None, column: str | None = None) -> int | None:
     text = _text(value)
     if text is None:
         return None
     try:
         return int(text)
     except ValueError as exc:
-        raise RowError(f"not a whole number: {text[:20]}") from exc
+        raise RowError(_problem("not a whole number", column)) from exc
 
 
 def _bool(value: str | None) -> bool | None:
@@ -107,17 +140,17 @@ def _bool(value: str | None) -> bool | None:
     return None
 
 
-def _date(value: str | None) -> date | None:
+def _date(value: str | None, column: str | None = None) -> date | None:
     text = _text(value)
     if text is None:
         return None
     try:
         return date.fromisoformat(text[:10])
     except ValueError as exc:
-        raise RowError("invalid date") from exc
+        raise RowError(_problem("invalid date", column)) from exc
 
 
-def _timestamp(value: str | None) -> datetime | None:
+def _timestamp(value: str | None, column: str | None = None) -> datetime | None:
     """Stride date-times: `YYYY-MM-DD HH:MM:SS` (UTC) or with an explicit offset."""
     text = _text(value)
     if text is None:
@@ -125,11 +158,11 @@ def _timestamp(value: str | None) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError as exc:
-        raise RowError("invalid date-time") from exc
+        raise RowError(_problem("invalid date-time", column)) from exc
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def _local_time(day: date, value: str | None) -> datetime | None:
+def _local_time(day: date, value: str | None, column: str | None = None) -> datetime | None:
     text = _text(value)
     if text is None:
         return None
@@ -140,7 +173,7 @@ def _local_time(day: date, value: str | None) -> datetime | None:
         except ValueError:
             continue
         return datetime.combine(day, clock)
-    raise RowError("invalid time")
+    raise RowError(_problem("invalid time", column))
 
 
 def normalize_phone(value: str | None) -> str | None:
@@ -175,7 +208,7 @@ def _patient_columns(row: dict[str, str], _tz: ZoneInfo) -> dict[str, Any]:
         "external_id": _text(row.get("External Id")),
         "first_name": _text(row.get("First Name")),
         "last_name": _text(row.get("Last Name")),
-        "date_of_birth": _date(row.get("Date Of Birth")),
+        "date_of_birth": _date(row.get("Date Of Birth"), "Date Of Birth"),
         "gender": _text(row.get("Gender")),
         "personal_email": personal,
         "work_email": work,
@@ -193,45 +226,45 @@ def _patient_columns(row: dict[str, str], _tz: ZoneInfo) -> dict[str, Any]:
         "zip": _text(row.get("Zip")),
         "marketing_opt_in": _bool(row.get("Marketing Opt-in")),
         "referral_source": _text(row.get("Referral Source")),
-        "first_appointment_at": _timestamp(row.get("First Appointment")),
-        "latest_appointment_at": _timestamp(row.get("Latest Appointment")),
+        "first_appointment_at": _timestamp(row.get("First Appointment"), "First Appointment"),
+        "latest_appointment_at": _timestamp(row.get("Latest Appointment"), "Latest Appointment"),
     }
 
 
 def _case_columns(row: dict[str, str], _tz: ZoneInfo) -> dict[str, Any]:
     return {
-        "patient_stride_id": _int(row.get("Patient Id")),
+        "patient_stride_id": _int(row.get("Patient Id"), "Patient Id"),
         "title": _text(row.get("Title")),
         "status": _text(row.get("Status")),
-        "referring_provider_id": _int(row.get("Referring Provider Id")),
+        "referring_provider_id": _int(row.get("Referring Provider Id"), "Referring Provider Id"),
         "referring_provider_name": _text(row.get("Referring Provider Name")),
-        "last_appointment_at": _timestamp(row.get("Last Appointment")),
+        "last_appointment_at": _timestamp(row.get("Last Appointment"), "Last Appointment"),
     }
 
 
 def _appointment_slot(row: dict[str, str], tz: ZoneInfo) -> dict[str, Any]:
-    day = _date(row.get("Date"))
+    day = _date(row.get("Date"), "Date")
     if day is None:
         raise RowError("missing appointment date")
-    starts = _local_time(day, row.get("Start Time"))
+    starts = _local_time(day, row.get("Start Time"), "Start Time")
     if starts is None:
         raise RowError("missing appointment start time")
-    ends = _local_time(day, row.get("End Time"))
+    ends = _local_time(day, row.get("End Time"), "End Time")
     return {
-        "case_stride_id": _int(row.get("Case Id")),
+        "case_stride_id": _int(row.get("Case Id"), "Case Id"),
         "starts_at_local": starts,
         "ends_at_local": ends,
         "start_utc": starts.replace(tzinfo=tz).astimezone(UTC),
         "end_utc": ends.replace(tzinfo=tz).astimezone(UTC) if ends else None,
-        "appointment_type_id": _int(row.get("Appointment Type Id")),
-        "location_id": _int(row.get("Location Id")),
-        "clinician_id": _int(row.get("Primary Attendee Id")),
+        "appointment_type_id": _int(row.get("Appointment Type Id"), "Appointment Type Id"),
+        "location_id": _int(row.get("Location Id"), "Location Id"),
+        "clinician_id": _int(row.get("Primary Attendee Id"), "Primary Attendee Id"),
     }
 
 
 def _appointment_columns(row: dict[str, str], tz: ZoneInfo) -> dict[str, Any]:
     return {
-        "patient_stride_id": _int(row.get("Patient Id")),
+        "patient_stride_id": _int(row.get("Patient Id"), "Patient Id"),
         **_appointment_slot(row, tz),
         "appointment_type": _text(row.get("Appointment Type")),
         "category": _text(row.get("Category")),
@@ -268,7 +301,7 @@ def _location_columns(row: dict[str, str], _tz: ZoneInfo) -> dict[str, Any]:
 
 
 def _other_columns(row: dict[str, str], _tz: ZoneInfo) -> dict[str, Any]:
-    return {"patient_stride_id": _int(row.get("Patient Id"))}
+    return {"patient_stride_id": _int(row.get("Patient Id"), "Patient Id")}
 
 
 @dataclass(frozen=True)
@@ -378,22 +411,24 @@ def _parse_row(spec: EntitySpec, row: dict[str, str], tz: ZoneInfo) -> tuple[str
     action = (_text(row.get("Action")) or "").lower()
     if action not in {"upsert", "delete"}:
         raise RowError("Action must be Upsert or Delete")
-    modified = _timestamp(row.get("Modified Date Time"))
+    modified = _timestamp(row.get("Modified Date Time"), "Modified Date Time")
     if modified is None:
         raise RowError("missing Modified Date Time")
-    values: dict[str, Any] = {"stride_id": _int(row.get(spec.id_column)), "stride_modified_at": modified}
+    values: dict[str, Any] = {
+        "stride_id": _int(row.get(spec.id_column), spec.id_column), "stride_modified_at": modified,
+    }
     if action == "upsert":
         if values["stride_id"] is None:
             raise RowError(f"missing {spec.id_column}")
         values.update(spec.columns(row, tz))
-        values["stride_created_at"] = _timestamp(row.get("Created Date Time"))
+        values["stride_created_at"] = _timestamp(row.get("Created Date Time"), "Created Date Time")
         values["raw"] = json.dumps(row, separators=(",", ":"))
     elif values["stride_id"] is None:
         if spec.table != "stride_appointments":
             raise RowError(f"delete is missing {spec.id_column}")
         values.update(_appointment_slot(row, tz))
         # Kept only so an unmatched delete can be traced to the patient's lead (never written).
-        values["patient_stride_id"] = _int(row.get("Patient Id"))
+        values["patient_stride_id"] = _int(row.get("Patient Id"), "Patient Id")
         if values["case_stride_id"] is None:
             raise RowError("delete has neither Appointment Id nor Case Id")
     return action, values
@@ -492,7 +527,7 @@ def apply_file(
                 try:
                     action, values = _parse_row(spec, row, tz)
                 except RowError as exc:
-                    result.issue(number, _text(row.get(spec.id_column)), str(exc))
+                    result.issue(number, row.get(spec.id_column), str(exc))
                     continue
                 valid += 1
                 copy.write_row((valid, number, action, *(values.get(name) for name in stage_cols[3:])))

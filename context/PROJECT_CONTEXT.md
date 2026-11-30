@@ -3208,3 +3208,35 @@ Owner decisions 29 Oct. Demo call: referral for ankle, patient asked for spine, 
 - Round-6 check: `ANY_HAND_OFF` also counts an open case change card and an open booking card the front desk finishes
   (`ANY_HAND_OFF_CODES`), and a failed booking's front desk text in the same reply (`BOOKING_FRONT_DESK`); the test chat
   counts REPORTED_CASE_CHANGE and FOLLOW_UP / UNCONFIRMED / PATIENT_EXISTS the same way. booking_problem unchanged.
+
+### 2026-12-01 — Stride import: outages never park a good file, only export names, no links, no PHI in issues (owner; demo, built, not deployed)
+
+From the SFTP review (`Reference/SFTP/sftp-test-2026-12-01/review.md`, items 3, 4, 7, 8). Code:
+`stride_import_worker.py`, `services/stride_import.py`; doc `docs/PHASE2.md` §2-3.
+
+- Item 3: a database outage mid-file (psycopg `InterfaceError`, or `OperationalError` with no SQLSTATE or
+  class 08/40/53/57/58 or 55P03), a stop (SIGTERM raises `WorkerStopping` only inside an import, so psycopg
+  cancels the query and the transaction rolls back) and "another importer is running" give the attempt back
+  (`_refund_attempt`; kept in memory while the database is down). The file stays first in line and is
+  retried; `main()` backs off (poll x2 per failed tick, max 15 min). Only other errors (crash while reading the
+  file) count towards `STRIDE_IMPORT_MAX_ATTEMPTS`; a SIGKILL/OOM still counts (attempt saved first).
+- Item 4: only `<type>_<YYYYMMDDHHMMSS>.csv` is picked up; any other name is left alone, logged once, not
+  counted in `inbox_waiting`. Right shape with an unknown type goes to error after 1 hour untouched. The old
+  `.part/.tmp` suffix list is gone (the name rule covers it).
+- Item 7: symlinks, hard links (`st_nlink > 1`), FIFOs, folders are skipped (lstat; `O_NOFOLLOW` open re-checked
+  with fstat; `_move` re-checks). Container user root and sshd `-P symlink,hardlink` are server config, not
+  changed.
+- Item 8: row issues name the kind and the column (`not a whole number: Patient Id`), never the value;
+  `stride_id` kept only when the Id cell is digits. Issue keys unchanged (`row`, `stride_id`, `reason`); the
+  dashboard only shows counts and `error`. Old rows in `stride_import_files.issues` are not rewritten.
+- Tests: `tests/test_stride_import_worker.py` (new, no DB), `test_stride_import.py`,
+  `test_stride_import_integration.py` (local Postgres 17); each new test fails without the fix.
+- Review of the fixes (same day, `Reference/SFTP/sftp-test-2026-12-01/review-fixes.md`): `.csv` matched in any
+  case; any other non-temporary name goes to error after 1 hour untouched (Stride's sample was
+  `Testappointments_<stamp>.csv`; it must never sit unseen); `.part/.tmp/...` and `.` names never moved but shown
+  when older than 1 hour; heartbeat counts unrecognized / uploading / unsafe files and `stride_sync_status`
+  alerts on them. Class 53 (disk full, out of memory, temp_file_limit) now counts as an attempt (parked after 3,
+  bounded harm, file kept in error). Backoff writes a `waiting_for_database` heartbeat every minute and ends when
+  the database answers. Give-backs are a per-file counter. `stride_id` in issues: 1-9 digits, not an 8-digit
+  date. Logged-once names bounded (500). Not done (notes): one read for checksum + import (review 5) and the
+  cross-mount move race (review 6, fix = one parent mount).

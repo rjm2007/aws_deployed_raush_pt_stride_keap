@@ -20,6 +20,10 @@ def test_file_name_gives_entity_and_export_time():
     assert exported == datetime(2026, 4, 9, 15, 35, 30, tzinfo=UTC)
 
 
+def test_upper_case_extension_is_a_real_export():
+    assert parse_file_name("patients_20260409153530.CSV")[0] == "patients"
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -121,3 +125,34 @@ def test_each_entity_lists_exactly_the_columns_its_parser_returns():
     row = {"Date": "2026-01-01", "Start Time": "9:00 AM", "End Time": "10:00 AM"}
     for name, spec in ENTITIES.items():
         assert tuple(spec.columns(row, ZoneInfo("America/New_York"))) == spec.fields, name
+
+
+# --- no patient data in row issues (review 2026-12-01, item 8) ---------------
+
+
+def test_row_problem_names_the_column_never_the_value():
+    from rpt_agent.services.stride_import import RowError, _date, _int, _timestamp
+
+    with pytest.raises(RowError) as bad_int:
+        _int("Jane Doe", "Patient Id")
+    assert str(bad_int.value) == "not a whole number: Patient Id"
+    with pytest.raises(RowError) as bad_date:
+        _date("(555) 201-7777", "Date Of Birth")
+    assert str(bad_date.value) == "invalid date: Date Of Birth"
+    with pytest.raises(RowError) as bad_stamp:
+        _timestamp("Jane", "Modified Date Time")
+    assert "Jane" not in str(bad_stamp.value) and "Modified Date Time" in str(bad_stamp.value)
+
+
+@pytest.mark.parametrize(("cell", "kept"), [
+    ("1234", "1234"), (" 77 ", "77"), ("123456789", "123456789"), ("Doe", None), ("(555) 201-7777", None),
+    ("1990-01-01", None), ("", None), (None, None), ("١٢٣", None),
+    ("5552017777", None), ("15552017777", None),  # digits-only phones
+    ("19800101", None), ("01011980", None), ("12311999", None),  # digits-only birthdays
+])
+def test_issue_keeps_only_a_numeric_record_id(cell, kept):
+    from rpt_agent.services.stride_import import ApplyResult
+
+    result = ApplyResult()
+    result.issue(5, cell, "not a whole number: Id")
+    assert result.issues == [{"row": 5, "stride_id": kept, "reason": "not a whole number: Id"}]
