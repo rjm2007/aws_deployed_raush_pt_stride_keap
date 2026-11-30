@@ -414,6 +414,26 @@ def read_rows(content: bytes, entity: str) -> list[dict[str, str]]:
         raise StrideFileError(f"CSV could not be parsed: {exc}") from exc
 
 
+def own_id_ok(row: dict[str, str], id_column: str) -> bool:
+    """Is the record's own id cell a real id?
+
+    A phone or the row's birthday shifted into the id column is a whole number too: it loaded as
+    the record's key, and a Delete shaped like it would tombstone a real record (breaker
+    2026-12-01, item 5b). Digits only, 1-9 (a 10-digit phone never passes). No general date
+    test here: a real 8-digit id can look like a date and would be refused forever; only the
+    row's own Date Of Birth written as digits is refused (review of the fixes, 2026-12-01).
+    safe_record_id (ids kept in issues) stays stricter.
+    """
+    text = _text(row.get(id_column)) or ""
+    if not RECORD_ID.fullmatch(text):
+        return False
+    try:
+        birthday = _date(row.get("Date Of Birth"))
+    except RowError:
+        return True
+    return birthday is None or text not in {birthday.strftime("%Y%m%d"), birthday.strftime("%m%d%Y")}
+
+
 def _parse_row(spec: EntitySpec, row: dict[str, str], tz: ZoneInfo) -> tuple[str, dict[str, Any]]:
     """One CSV row to (action, column values). Raises RowError for a row we cannot use."""
     if None in row or any(value is None for value in row.values()):
@@ -425,10 +445,7 @@ def _parse_row(spec: EntitySpec, row: dict[str, str], tz: ZoneInfo) -> tuple[str
     if modified is None:
         raise RowError("missing Modified Date Time")
     stride_id = _int(row.get(spec.id_column), spec.id_column)
-    # A birthday or phone shifted into the id column is a whole number too: it loaded as the
-    # record's key, and a Delete shaped like it would tombstone a real record (breaker 2026-12-01,
-    # item 5b). Same rule as the ids kept in issues.
-    if stride_id is not None and safe_record_id(_text(row.get(spec.id_column))) is None:
+    if stride_id is not None and not own_id_ok(row, spec.id_column):
         raise RowError(_problem("not a valid id", spec.id_column))
     values: dict[str, Any] = {"stride_id": stride_id, "stride_modified_at": modified}
     if action == "upsert":

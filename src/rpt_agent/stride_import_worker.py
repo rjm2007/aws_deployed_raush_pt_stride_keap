@@ -252,12 +252,14 @@ def ready_files(settings: Settings, now: float | None = None) -> list[Path]:
     scan = scan_inbox(settings)
     unrecognized_settle = max(settings.stride_file_settle_seconds, UNRECOGNIZED_SETTLE_SECONDS)
     files = []
-    for path, info in scan.exports:
+    for path, info in sorted(scan.exports, key=lambda item: file_sort_key(item[0].name)):
         age = now - _changed_at(info, now)
         if age < settings.stride_file_settle_seconds:
             continue
         if age < LOADED_SETTLE_SECONDS and not _ends_with_newline(path, info.st_size):
-            continue  # most likely cut mid-row: an upload that paused
+            # Most likely cut mid-row: an upload that paused. Later exports wait behind it, so
+            # oldest-first stays strict (review of the breaker fixes, 2026-12-01).
+            break
         files.append(path)
     files += [path for path, info in scan.unrecognized if now - _changed_at(info, now) >= unrecognized_settle]
     return sorted(files, key=lambda path: file_sort_key(path.name))
@@ -577,7 +579,11 @@ def _count_failure(path: Path, settings: Settings, trace: WorkflowTrace, attempt
 
 
 def process_file(
-    path: Path, settings: Settings, trace: WorkflowTrace, counts: dict[str, int] | None = None
+    path: Path,
+    settings: Settings,
+    trace: WorkflowTrace,
+    counts: dict[str, int] | None = None,
+    now: float | None = None,
 ) -> str:
     global _in_import
     name = _safe_name(path.name)
@@ -612,7 +618,7 @@ def process_file(
 
     attempt = _start_attempt(settings, path.name, entity, exported_at, sha256, size)
     if attempt["status"] == "processed":
-        _remember_loaded(path, info)
+        _remember_loaded(path, info, now)
         return "duplicate"
     if attempt["attempts"] > settings.stride_import_max_attempts:
         _finish(attempt["id"], "rejected", "gave up after repeated failures")
@@ -679,14 +685,27 @@ def process_file(
         unchanged=result.unchanged,
         issues=len(result.issues),
     )
-    _remember_loaded(path, info)
+    _remember_loaded(path, info, now)
     return "processed"
 
 
-def _remember_loaded(path: Path, info: os.stat_result) -> None:
+def _remember_loaded(path: Path, info: os.stat_result, now: float | None = None) -> None:
     """Keep a loaded file in the inbox until it settles (_archive_settled), by its state before
     the load: a file still growing during the load counts as changed and loads again."""
-    _loaded[path.name] = (_signature(info), time.time())
+    _loaded[path.name] = (_signature(info), time.time() if now is None else now)
+
+
+def is_file_fault(exc: BaseException) -> bool:
+    """True only for an error that comes from this one file (its bytes, its name, moving it).
+
+    Anything else (practice missing, a missing table or column, disk full, a bug) would park
+    every file in the inbox in one tick, with no record the dashboard could show: the tick stops
+    instead and the files wait (review of the breaker fixes, 2026-12-01).
+    """
+    if isinstance(exc, psycopg.Error):
+        # Plain data errors only (a value Postgres refuses); not setup, not class 53.
+        return isinstance(exc, (psycopg.DataError, psycopg.IntegrityError))
+    return isinstance(exc, (OSError, ValueError))  # ValueError covers UnicodeError
 
 
 def _park_crashed(path: Path, settings: Settings, trace: WorkflowTrace, exc: Exception) -> str:
@@ -701,11 +720,10 @@ def _park_crashed(path: Path, settings: Settings, trace: WorkflowTrace, exc: Exc
     match = EXPORT_NAME.match(path.name)
     entity = match["entity"] if match and match["entity"] in ENTITY_ORDER else "unknown"
     try:
-        size = path.lstat().st_size
-        _reject_unregistered(settings, path, f"error:{size}", size,
-                             f"unexpected error: {type(exc).__name__}", entity)
-    except Exception:  # noqa: BLE001 - the record is for the dashboard only
+        _record_crash(settings, path, f"unexpected error: {type(exc).__name__}", entity)
+    except Exception:  # noqa: BLE001 - no record: never move a file the dashboard cannot show
         _log.warning("stride_file_status_not_saved", extra={"event": "stride_file_status_not_saved"})
+        return "skipped"
     try:
         if _move(path, settings.stride_error_dir) is None:
             return "skipped"
@@ -714,6 +732,20 @@ def _park_crashed(path: Path, settings: Settings, trace: WorkflowTrace, exc: Exc
                                                      "details": {"file": name[:200]}})
         return "skipped"
     return "failed"
+
+
+def _record_crash(settings: Settings, path: Path, reason: str, entity: str) -> None:
+    """Mark the file rejected: its record left 'pending' ("Loading") by _start_attempt, or a new one."""
+    size = path.lstat().st_size
+    with transaction() as conn:
+        practice = _practice(conn, settings)
+        updated = conn.execute(
+            "update stride_import_files set status='rejected',error=%s,processed_at=now() "
+            "where practice_id=%s and file_name=%s and status in ('pending','retrying')",
+            (reason[:500], practice["id"], _safe_name(path.name)),
+        ).rowcount
+    if not updated:
+        _reject_unregistered(settings, path, f"error:{size}", size, reason, entity)
 
 
 def run_stride_import_tick(now: float | None = None) -> dict[str, int]:
@@ -725,20 +757,25 @@ def run_stride_import_tick(now: float | None = None) -> dict[str, int]:
     trace = WorkflowTrace("stride_import_tick", SERVICE, uuid4().hex)
     write_heartbeat(settings)
     _flush_refunds()
+    now = time.time() if now is None else now
+    parked = False
     for path in ready_files(settings, now):
         if _stop_requested:
             break
         try:
-            outcome = process_file(path, settings, trace, counts)
+            outcome = process_file(path, settings, trace, counts, now)
         except Exception as exc:
-            if is_transient(exc):
-                raise  # the database is down: nothing to do with this file
+            # Not this file's fault (database down, setup, disk full, a bug), or a second crash
+            # in one tick: stop the tick, the files wait (normal failure / backoff path).
+            if parked or not is_file_fault(exc):
+                raise
+            parked = True
             outcome = _park_crashed(path, settings, trace, exc)
         counts[outcome] = counts.get(outcome, 0) + 1
         if outcome in {"retry", "locked", "waiting"}:
             # Strict order: later exports wait until this one lands or is parked.
             break
-    _archive_settled(settings, time.time() if now is None else now)
+    _archive_settled(settings, now)
     reconciled_at = None
     with transaction() as conn:
         if conn.execute(LOCK_SQL).fetchone()["locked"]:

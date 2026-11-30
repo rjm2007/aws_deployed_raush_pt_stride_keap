@@ -3261,3 +3261,10 @@ From the breaker run (`Reference/SFTP/sftp-test-2026-12-01/breaker.md`). Code: `
 - Item 3b: an issue keeps `stride_id` only for a row with the header's column count.
 - Tests: `test_stride_import_worker.py`, `test_stride_import.py`; `test_stride_import_integration.py` passes on a
   local throwaway Postgres 16 (its fixture sets the settle time to 0 and ages files by mtime).
+- Review of these fixes (same day): the per-file guard parks a file only for an error from that file
+  (`is_file_fault`: OSError, ValueError, psycopg DataError / IntegrityError); practice missing, setup errors,
+  class 53 or a bug stop the tick (files wait), and a second crash in one tick stops it too. A file whose
+  rejected record cannot be saved is not moved; a record left 'pending' by a crash is marked rejected. The
+  record's own Id: 1-9 digits, refused only when it equals the row's own Date Of Birth as digits (no general
+  date test; `safe_record_id` for issues unchanged). An export held by the no-newline guard holds later exports
+  too (strict oldest-first). One clock (the tick's `now`) for loaded-at and settling.

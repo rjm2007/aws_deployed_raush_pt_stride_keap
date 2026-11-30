@@ -272,7 +272,8 @@ def test_loaded_at_is_when_the_load_finished_not_when_it_started():
 
 def _settings(inbox):
     return SimpleNamespace(**vars(inbox.settings), stride_max_file_mb=10, stride_import_max_attempts=3,
-                           stride_archive_dir=inbox.root / "archive", stride_error_dir=inbox.root / "error")
+                           stride_archive_dir=inbox.root / "archive", stride_error_dir=inbox.root / "error",
+                           stride_practice_slug="test")
 
 
 def _fake_load(monkeypatch, status="pending"):
@@ -389,7 +390,7 @@ def _tick_fakes(monkeypatch, settings, outcomes):
 
     class Conn:
         def execute(self, sql, *args):
-            return SimpleNamespace(fetchone=lambda: {"locked": False})
+            return SimpleNamespace(fetchone=lambda: {"locked": False, "id": 1, "timezone": "UTC"}, rowcount=1)
 
     class Tx:
         def __enter__(self):
@@ -487,3 +488,93 @@ def test_copy_name_of_a_255_byte_file_stays_within_255_bytes(inbox):
     assert len(names) == 3
     assert all(len(os.fsencode(n)) <= 255 and n.endswith(".csv") for n in names)
     assert worker._numbered("patients_1.csv", 2) == "patients_1.2.csv"
+
+
+# --- review of the breaker fixes (2026-12-01) ----------------------------------
+
+
+@pytest.mark.parametrize("exc", [
+    RuntimeError("practice 'rpt' not found"),
+    psycopg.errors.UndefinedTable(),
+    psycopg.errors.UndefinedColumn(),
+    psycopg.errors.DiskFull(),
+    KeyError("id"),  # a bug, not the file
+])
+def test_setup_or_database_fault_stops_the_tick_and_parks_nothing(inbox, monkeypatch, exc):
+    """b1b7a0a parked every inbox file in one tick when the fault was the setup, not the file."""
+    settings = _settings(inbox)
+    settings.stride_import_enabled = True
+    names = ["patients_20261001100000.csv", "patients_20261001110000.csv"]
+    for name in names:
+        inbox.drop(name)
+    seen = _tick_fakes(monkeypatch, settings, dict.fromkeys(names, exc))
+    with pytest.raises(type(exc)):
+        worker.run_stride_import_tick()
+    assert seen == names[:1]
+    assert sorted(p.name for p in inbox.folder.iterdir()) == names
+    assert not settings.stride_error_dir.exists()
+
+
+def test_at_most_one_file_is_parked_per_tick(inbox, monkeypatch):
+    settings = _settings(inbox)
+    settings.stride_import_enabled = True
+    first, second, third = (f"patients_202610011{h}0000.csv" for h in (0, 1, 2))
+    for name in (first, second, third):
+        inbox.drop(name)
+    seen = _tick_fakes(monkeypatch, settings, {first: ValueError("a"), second: OSError("b"), third: "processed"})
+    with pytest.raises(OSError):
+        worker.run_stride_import_tick()
+    assert seen == [first, second]
+    assert [p.name for p in settings.stride_error_dir.rglob("*.csv")] == [first]
+    assert sorted(p.name for p in inbox.folder.iterdir()) == [second, third]
+
+
+def test_bad_file_is_not_moved_when_its_record_cannot_be_saved(inbox, monkeypatch):
+    settings = _settings(inbox)
+    settings.stride_import_enabled = True
+    inbox.drop(GOOD)
+    _tick_fakes(monkeypatch, settings, {GOOD: ValueError("boom")})
+
+    def record_fails(*args):
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(worker, "_record_crash", record_fails)
+    assert worker.run_stride_import_tick()["skipped"] == 1
+    assert (inbox.folder / GOOD).exists() and not settings.stride_error_dir.exists()
+
+
+@pytest.mark.parametrize(("pending_rows", "inserted"), [(1, False), (0, True)])
+def test_crash_marks_the_pending_record_rejected(inbox, monkeypatch, pending_rows, inserted):
+    """A crash after _start_attempt left the record 'pending' ("Loading") forever."""
+    sql = []
+
+    class Conn:
+        def execute(self, text, params=None):
+            sql.append(text)
+            return SimpleNamespace(fetchone=lambda: {"id": 1, "timezone": "UTC"}, rowcount=pending_rows)
+
+    class Tx:
+        def __enter__(self):
+            return Conn()
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(worker, "transaction", Tx)
+    worker._record_crash(SimpleNamespace(stride_practice_slug="x"), inbox.drop(GOOD), "unexpected error: X",
+                         "patients")
+    assert any(t.startswith("update stride_import_files set status='rejected'") for t in sql)
+    assert any(t.startswith("insert into stride_import_files") for t in sql) is inserted
+
+
+def test_newer_export_waits_behind_an_older_one_cut_mid_row(inbox):
+    """The no-newline guard skipped the older file and let a newer one load first."""
+    inbox.drop("patients_20261001100000.csv", b"Id,Name\n1,Doe\n2,Sm")
+    inbox.drop("appointments_20261001110000.csv")
+    assert _ready(inbox) == []
+
+
+def test_loaded_time_is_the_ticks_clock(inbox, monkeypatch):
+    _fake_load(monkeypatch)
+    worker.process_file(inbox.drop(GOOD), _settings(inbox), TRACE, now=1234.0)
+    assert worker._loaded[GOOD][1] == 1234.0

@@ -161,18 +161,37 @@ def test_issue_keeps_only_a_numeric_record_id(cell, kept):
 # --- breaker 2026-12-01 ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("cell", ["19800101", "2025550123", "01011980", "-5"])
-def test_date_or_phone_in_the_id_column_is_a_row_issue(cell):
+@pytest.mark.parametrize(("cell", "birthday"), [
+    ("2025550123", ""), ("15552017777", ""), ("-5", ""),  # phones, not an id
+    ("19800101", "1980-01-01"), ("01011980", "1980-01-01"),  # the row's own birthday
+])
+def test_phone_or_the_rows_birthday_in_the_id_column_is_a_row_issue(cell, birthday):
     """Item 5b: a birthday / phone in the patients Id loaded as the patient's Stride id."""
     from zoneinfo import ZoneInfo
 
     from rpt_agent.services.stride_import import ENTITIES, RowError, _parse_row
 
     for action in ("Upsert", "Delete"):
-        row = {"Action": action, "Modified Date Time": "2026-01-01 10:00:00", "Id": cell}
+        row = {"Action": action, "Modified Date Time": "2026-01-01 10:00:00", "Id": cell,
+               "Date Of Birth": birthday}
         with pytest.raises(RowError) as bad:
             _parse_row(ENTITIES["patients"], row, ZoneInfo("America/New_York"))
         assert str(bad.value) == "not a valid id: Id"
+
+
+@pytest.mark.parametrize(("cell", "row_extra"), [
+    ("19800101", {}),  # date-like id, no birthday column (appointments)
+    ("19800101", {"Date Of Birth": "1975-03-04"}),  # date-like id, another birthday
+    ("12311999", {"Date Of Birth": "not a date"}),
+])
+def test_real_id_that_looks_like_a_date_still_loads(cell, row_extra):
+    """Review of the fixes: a general date test refused real 8-digit ids forever (about 0.15%)."""
+    from zoneinfo import ZoneInfo
+
+    from rpt_agent.services.stride_import import ENTITIES, _parse_row
+
+    row = {"Action": "Delete", "Modified Date Time": "2026-01-01 10:00:00", "Id": cell, **row_extra}
+    assert _parse_row(ENTITIES["patients"], row, ZoneInfo("America/New_York"))[1]["stride_id"] == int(cell)
 
 
 def test_real_id_still_loads():
