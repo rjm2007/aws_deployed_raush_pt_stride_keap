@@ -23,6 +23,9 @@ def get_pool() -> ConnectionPool:
         max_idle=settings.db_pool_max_idle_seconds,
         open=True,
         timeout=settings.db_pool_timeout_seconds,
+        # Check each connection on checkout: after a database outage, connections pooled before
+        # it are dead and would fail the first ticks (possibly right after a dispatch) (2026-12-01).
+        check=ConnectionPool.check_connection,
         kwargs={"row_factory": dict_row, "connect_timeout": int(settings.db_pool_timeout_seconds)},
     )
 

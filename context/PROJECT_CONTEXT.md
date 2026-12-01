@@ -3284,3 +3284,9 @@ From the breaker run (`Reference/SFTP/sftp-test-2026-12-01/breaker.md`). Code: `
   worker holding the lock still stops the process. keap/sms-agent now also check the lock before each tick.
   Their tick-failure log event is now `worker_tick_failed` with the service name. Sheet, booking and Stride
   workers take no session lock connection and do not crash on an outage (unchanged). Tests in `tests/test_worker.py`.
+- Review follow-up (same day): while already waiting after an outage, a busy lock (`LockBusy`, e.g. our own dead
+  session's lock not yet freed by the server) is waited out with the same backoff; busy at first start still
+  exits. Lock connections use TCP keepalives (`LOCK_KEEPALIVES`). The DB pool checks each connection on checkout
+  (`check=ConnectionPool.check_connection`, `db.py`) and is checked once when the lock is re-taken, so
+  connections pooled before the outage do not fail the first ticks. The lock connection must be a direct /
+  session Postgres connection, never a transaction-mode pooler (port 6543).

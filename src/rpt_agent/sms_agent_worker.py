@@ -20,7 +20,7 @@ from psycopg.types.json import Jsonb
 
 from .config import Settings, get_settings
 from .db import transaction
-from .locked_loop import run_locked_loop
+from .locked_loop import LOCK_KEEPALIVES, LockBusy, run_locked_loop
 from .observability import WorkflowTrace, configure_logging
 from .providers import ProviderClients, ProviderError
 from .services import sms_inbound
@@ -58,13 +58,13 @@ returning j.id,j.lead_id,j.phone_e164,j.last_inbound_id,j.attempts
 @contextmanager
 def sms_agent_worker_lock(database_url: str, connect_timeout: float):
     with psycopg.connect(
-        database_url, autocommit=True, connect_timeout=max(1, int(connect_timeout))
+        database_url, autocommit=True, connect_timeout=max(1, int(connect_timeout)), **LOCK_KEEPALIVES
     ) as conn:
         acquired = conn.execute(
             "select pg_try_advisory_lock(%s)", (SMS_AGENT_WORKER_LOCK_ID,)
         ).fetchone()[0]
         if not acquired:
-            raise RuntimeError("another sms-agent-worker already owns the worker lock")
+            raise LockBusy("another sms-agent-worker already owns the worker lock")
         try:
             yield conn
         finally:

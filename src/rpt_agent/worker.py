@@ -16,7 +16,7 @@ import psycopg
 
 from .config import get_settings
 from .db import transaction
-from .locked_loop import run_locked_loop
+from .locked_loop import LOCK_KEEPALIVES, LockBusy, run_locked_loop
 from .observability import WorkflowTrace, configure_logging
 from .providers import ProviderClients, ProviderError
 from .retry import retry_delay_seconds
@@ -39,13 +39,13 @@ def cadence_worker_lock(database_url: str, connect_timeout: float):
     with psycopg.connect(
         database_url,
         autocommit=True,
-        connect_timeout=max(1, int(connect_timeout)),
+        connect_timeout=max(1, int(connect_timeout)), **LOCK_KEEPALIVES
     ) as conn:
         acquired = conn.execute(
             "select pg_try_advisory_lock(%s)", (CADENCE_WORKER_LOCK_ID,)
         ).fetchone()[0]
         if not acquired:
-            raise RuntimeError("another cadence worker already owns the worker lock")
+            raise LockBusy("another cadence worker already owns the worker lock")
         try:
             yield conn
         finally:

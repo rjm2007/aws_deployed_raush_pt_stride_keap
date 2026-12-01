@@ -1,3 +1,5 @@
+import logging
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from datetime import time as dtime
 from zoneinfo import ZoneInfo
@@ -516,7 +518,7 @@ class _OutageLockConnection:
         return _Result(one=(self.acquired,))
 
 
-def _run_worker_main(monkeypatch, connects, *, on_tick=None, ticks_before_stop=3):
+def _run_worker_main(monkeypatch, connects, *, on_tick=None, ticks_before_stop=3, pool_checks=None):
     """Run worker.main() with scripted psycopg.connect results; returns (ticks, sleeps).
 
     Each tick records whether the newest lock connection was alive and holding the lock.
@@ -529,11 +531,14 @@ def _run_worker_main(monkeypatch, connects, *, on_tick=None, ticks_before_stop=3
     opened: list[_OutageLockConnection] = []
     ticks: list[bool] = []
     sleeps: list[float] = []
+    pool_checks = pool_checks if pool_checks is not None else []
 
     def connect(*_args, **_kwargs):
         item = script.pop(0)
         if item == "down":
             raise psycopg.OperationalError("connection refused")
+        if item == "busy":
+            item = _OutageLockConnection(acquired=False)
         opened.append(item)
         return item
 
@@ -555,6 +560,7 @@ def _run_worker_main(monkeypatch, connects, *, on_tick=None, ticks_before_stop=3
     monkeypatch.setattr(worker.psycopg, "connect", connect)
     monkeypatch.setattr(worker, "run_tick", tick)
     monkeypatch.setattr(locked_loop.time, "sleep", sleep)
+    monkeypatch.setattr(locked_loop, "_check_pool", lambda _logger: pool_checks.append(len(ticks)))
     with pytest.raises(_Stop):
         worker.main()
     return ticks, sleeps
@@ -681,7 +687,81 @@ def test_other_singleton_workers_wait_for_database_at_start(monkeypatch, module_
     if hasattr(module, "ProviderClients"):
         monkeypatch.setattr(module, "ProviderClients", lambda *_a, **_k: object())
     monkeypatch.setattr(locked_loop.time, "sleep", sleep)
+    monkeypatch.setattr(locked_loop, "_check_pool", lambda _logger: None)
     with pytest.raises(_Stop):
         module.main()
     assert sleeps[0] == 5.0  # waited instead of crashing
     assert script == [] and ticks == [1]  # then took the lock and ticked
+
+
+def test_worker_waits_out_its_own_stale_lock_after_an_outage(monkeypatch):
+    """Review 2026-12-01: after a network drop the server may still hold our dead session's lock.
+    While already waiting, a busy lock is another wait (pg_try_advisory_lock is atomic), not an exit."""
+    first = _OutageLockConnection()
+    pool_checks: list[int] = []
+
+    def lose_database(n, opened):
+        if n == 1:
+            opened[-1].dead = True
+
+    ticks, sleeps = _run_worker_main(
+        monkeypatch, [first, "busy", "busy", _OutageLockConnection()], on_tick=lose_database,
+        ticks_before_stop=2, pool_checks=pool_checks,
+    )
+    assert ticks == [True, True]  # no tick while the lock was busy
+    assert [x for x in sleeps if x >= 5.0][:3] == [5.0, 10.0, 20.0]
+    assert pool_checks == [1]  # pooled connections checked once the lock is back, before tick 2
+
+
+def test_lock_busy_at_first_start_still_stops_the_process():
+    from rpt_agent.locked_loop import LockBusy, run_locked_loop
+
+    @contextmanager
+    def busy():
+        raise LockBusy("another cadence worker already owns the worker lock")
+        yield  # pragma: no cover
+
+    ticks, sleeps = [], []
+    with pytest.raises(LockBusy):
+        run_locked_loop(busy, lambda: ticks.append(1), 1, service="worker",
+                        logger=logging.getLogger("t"), sleep=sleeps.append)
+    assert ticks == [] and sleeps == []
+
+
+def test_lock_connections_use_tcp_keepalives(monkeypatch):
+    from rpt_agent import keap_sync_worker, sms_agent_worker
+    from rpt_agent.locked_loop import LOCK_KEEPALIVES
+
+    for module, helper in [(keap_sync_worker, keap_sync_worker.keap_worker_lock),
+                           (sms_agent_worker, sms_agent_worker.sms_agent_worker_lock),
+                           (None, cadence_worker_lock)]:
+        seen = {}
+
+        def connect(*_a, seen=seen, **kwargs):
+            seen.update(kwargs)
+            return _LockConnection()
+
+        monkeypatch.setattr("psycopg.connect", connect)
+        with helper("postgresql://example", 5):
+            pass
+        assert LOCK_KEEPALIVES.items() <= seen.items()
+
+
+def test_pool_checks_connections_on_checkout(monkeypatch):
+    """Connections pooled before an outage are dead after it; the pool tests each on checkout."""
+    from psycopg_pool import ConnectionPool
+
+    from rpt_agent import db
+
+    captured = {}
+    monkeypatch.setattr(db, "ConnectionPool", type("P", (), {
+        "check_connection": ConnectionPool.check_connection,
+        "__init__": lambda self, **kw: captured.update(kw)}))
+    settings = get_settings().model_copy(update={"supabase_db_url": "postgresql://example"})
+    monkeypatch.setattr(db, "get_settings", lambda: settings)
+    db.get_pool.cache_clear()
+    try:
+        db.get_pool()
+    finally:
+        db.get_pool.cache_clear()
+    assert captured["check"] is ConnectionPool.check_connection

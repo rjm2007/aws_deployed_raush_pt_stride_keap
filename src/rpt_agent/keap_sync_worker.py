@@ -20,7 +20,7 @@ from psycopg.types.json import Jsonb
 
 from .config import Settings, get_settings
 from .db import transaction
-from .locked_loop import run_locked_loop
+from .locked_loop import LOCK_KEEPALIVES, LockBusy, run_locked_loop
 from .observability import WorkflowTrace, configure_logging
 from .services import keap_desired, keap_oauth
 from .services.keap_client import KeapClient, KeapRateLimited
@@ -41,11 +41,11 @@ _state: dict[str, Any] = {"last_full": None, "client": None, "stats_day": None}
 @contextmanager
 def keap_worker_lock(database_url: str, connect_timeout: float):
     with psycopg.connect(
-        database_url, autocommit=True, connect_timeout=max(1, int(connect_timeout))
+        database_url, autocommit=True, connect_timeout=max(1, int(connect_timeout)), **LOCK_KEEPALIVES
     ) as conn:
         acquired = conn.execute("select pg_try_advisory_lock(%s)", (KEAP_WORKER_LOCK_ID,)).fetchone()[0]
         if not acquired:
-            raise RuntimeError("another keap-worker already owns the worker lock")
+            raise LockBusy("another keap-worker already owns the worker lock")
         try:
             yield conn
         finally:
