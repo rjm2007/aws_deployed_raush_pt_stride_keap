@@ -484,3 +484,204 @@ def test_settings_hold_defaults():
     settings = Settings(_env_file=None)
     assert settings.cadence_hold_after_text_hours == 24
     assert settings.cadence_hold_after_text_test_minutes == 10
+
+
+# --- Database outage: wait and re-take the lock in-process (no crash loop, 2026-12-01) ---
+
+
+class _Stop(BaseException):
+    """Ends the worker's endless loop from a fake sleep."""
+
+
+class _OutageLockConnection:
+    """Lock connection that can lose the server: every query then raises OperationalError."""
+
+    def __init__(self, acquired=True):
+        self.acquired = acquired
+        self.dead = False
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.closed = True
+        return False
+
+    def execute(self, query, params=None):
+        import psycopg
+
+        if self.dead:
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+        return _Result(one=(self.acquired,))
+
+
+def _run_worker_main(monkeypatch, connects, *, on_tick=None, ticks_before_stop=3):
+    """Run worker.main() with scripted psycopg.connect results; returns (ticks, sleeps).
+
+    Each tick records whether the newest lock connection was alive and holding the lock.
+    """
+    import psycopg
+
+    from rpt_agent import locked_loop, worker
+
+    script = list(connects)
+    opened: list[_OutageLockConnection] = []
+    ticks: list[bool] = []
+    sleeps: list[float] = []
+
+    def connect(*_args, **_kwargs):
+        item = script.pop(0)
+        if item == "down":
+            raise psycopg.OperationalError("connection refused")
+        opened.append(item)
+        return item
+
+    def tick():
+        held = bool(opened) and opened[-1].acquired and not opened[-1].dead and not opened[-1].closed
+        ticks.append(held)
+        if on_tick:
+            on_tick(len(ticks), opened)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(ticks) >= ticks_before_stop:
+            raise _Stop
+
+    settings = get_settings().model_copy(update={"worker_poll_seconds": 1})
+    monkeypatch.setattr(worker, "configure_logging", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(type(settings), "runtime_errors", lambda *_a, **_k: [])
+    monkeypatch.setattr(worker.psycopg, "connect", connect)
+    monkeypatch.setattr(worker, "run_tick", tick)
+    monkeypatch.setattr(locked_loop.time, "sleep", sleep)
+    with pytest.raises(_Stop):
+        worker.main()
+    return ticks, sleeps
+
+
+def test_worker_waits_for_database_at_start_instead_of_crashing(monkeypatch, caplog):
+    """Demo outage 2026-12-01: the worker crash-looped 11 times while the database was down."""
+    from rpt_agent.locked_loop import DB_WAIT_FIRST_SECONDS
+
+    with caplog.at_level("WARNING"):
+        ticks, sleeps = _run_worker_main(
+            monkeypatch, ["down", "down", _OutageLockConnection()], ticks_before_stop=1
+        )
+    assert ticks == [True]  # no tick before the lock was held
+    assert sleeps[:2] == [DB_WAIT_FIRST_SECONDS, DB_WAIT_FIRST_SECONDS * 2]
+    waits = [r for r in caplog.records if getattr(r, "event", None) == "worker_waiting_for_database"]
+    assert len(waits) == 1  # one warning per outage, not per retry
+    assert "connection refused" not in waits[0].getMessage()
+
+
+def test_worker_lost_lock_connection_stops_ticks_until_relocked(monkeypatch):
+    first, second = _OutageLockConnection(), _OutageLockConnection()
+
+    def lose_database(n, opened):
+        if n == 1:
+            opened[-1].dead = True  # the database goes away after the first tick
+
+    ticks, sleeps = _run_worker_main(
+        monkeypatch, [first, "down", second], on_tick=lose_database, ticks_before_stop=3
+    )
+    # Every tick ran while the newest lock connection was alive and held the lock.
+    assert ticks == [True, True, True]
+    assert first.closed
+    # After the loss: wait 5 s, still down, wait 10 s, then re-locked on the second connection.
+    assert 5.0 in sleeps and 10.0 in sleeps
+    assert sleeps.index(5.0) < sleeps.index(10.0)
+
+
+def test_worker_backoff_is_capped(monkeypatch):
+    from rpt_agent.locked_loop import DB_WAIT_MAX_SECONDS
+
+    ticks, sleeps = _run_worker_main(
+        monkeypatch, ["down"] * 7 + [_OutageLockConnection()], ticks_before_stop=1
+    )
+    assert sleeps[:7] == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0]
+    assert max(sleeps) == DB_WAIT_MAX_SECONDS
+    assert ticks == [True]
+
+
+def test_worker_still_exits_when_another_worker_holds_the_lock(monkeypatch):
+    from rpt_agent import locked_loop, worker
+
+    ran, slept = [], []
+    settings = get_settings()
+    monkeypatch.setattr(worker, "configure_logging", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(type(settings), "runtime_errors", lambda *_a, **_k: [])
+    monkeypatch.setattr(worker.psycopg, "connect", lambda *_a, **_k: _OutageLockConnection(acquired=False))
+    monkeypatch.setattr(worker, "run_tick", lambda: ran.append(1))
+    monkeypatch.setattr(locked_loop.time, "sleep", slept.append)
+    with pytest.raises(RuntimeError, match="another cadence worker"):
+        worker.main()
+    assert ran == [] and slept == []
+
+
+def test_worker_stop_signal_exits_while_waiting_for_database(monkeypatch):
+    import psycopg
+
+    from rpt_agent import locked_loop, worker
+
+    def interrupted(_seconds):
+        raise KeyboardInterrupt
+
+    def down(*_a, **_k):
+        raise psycopg.OperationalError("connection refused")
+
+    settings = get_settings()
+    monkeypatch.setattr(worker, "configure_logging", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(type(settings), "runtime_errors", lambda *_a, **_k: [])
+    monkeypatch.setattr(worker.psycopg, "connect", down)
+    monkeypatch.setattr(locked_loop.time, "sleep", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        worker.main()
+
+
+@pytest.mark.parametrize("module_name,tick_name,enabled_flag", [
+    ("keap_sync_worker", "run_keap_sync_tick", "keap_sync_enabled"),
+    ("sms_agent_worker", "run_tick", "sms_agent_enabled"),
+])
+def test_other_singleton_workers_wait_for_database_at_start(monkeypatch, module_name, tick_name,
+                                                             enabled_flag):
+    """keap-worker and sms-agent-worker had the same crash loop: they now share the waiting loop."""
+    import importlib
+
+    import psycopg
+
+    from rpt_agent import locked_loop
+
+    module = importlib.import_module(f"rpt_agent.{module_name}")
+    script = ["down", _OutageLockConnection()]
+    ticks: list[int] = []
+    sleeps: list[float] = []
+
+    def connect(*_a, **_k):
+        item = script.pop(0)
+        if item == "down":
+            raise psycopg.OperationalError("connection refused")
+        return item
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if ticks:
+            raise _Stop
+
+    settings = get_settings().model_copy(update={
+        enabled_flag: True, "supabase_db_url": "postgresql://example"})
+    monkeypatch.setattr(module, "configure_logging", lambda *_a, **_k: None)
+    monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(type(settings), "runtime_errors", lambda *_a, **_k: [])
+    monkeypatch.setattr(module.psycopg, "connect", connect)
+    monkeypatch.setattr(module, tick_name, lambda *_a, **_k: ticks.append(1) or {"processed": 0, "stuck": 0})
+    monkeypatch.setattr(module, "write_heartbeat", lambda **_k: None)
+    if hasattr(module, "ProviderClients"):
+        monkeypatch.setattr(module, "ProviderClients", lambda *_a, **_k: object())
+    monkeypatch.setattr(locked_loop.time, "sleep", sleep)
+    with pytest.raises(_Stop):
+        module.main()
+    assert sleeps[0] == 5.0  # waited instead of crashing
+    assert script == [] and ticks == [1]  # then took the lock and ticked

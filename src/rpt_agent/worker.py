@@ -16,6 +16,7 @@ import psycopg
 
 from .config import get_settings
 from .db import transaction
+from .locked_loop import run_locked_loop
 from .observability import WorkflowTrace, configure_logging
 from .providers import ProviderClients, ProviderError
 from .retry import retry_delay_seconds
@@ -869,21 +870,15 @@ def main() -> None:
     errors = settings.runtime_errors("worker")
     if errors:
         raise RuntimeError("; ".join(errors))
-    interval = settings.worker_poll_seconds
-    with cadence_worker_lock(settings.supabase_db_url, settings.db_pool_timeout_seconds) as lock_conn:
-        logging.getLogger(__name__).info("worker_started", extra={"event": "worker_started"})
-        while True:
-            started = time.monotonic()
-            # A lost lock connection releases the lock. Exit instead of
-            # continuing to dispatch without ownership.
-            lock_conn.execute("select 1")
-            try:
-                run_tick()
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "worker_tick_failed", extra={"event": "worker_tick_failed"}
-                )
-            time.sleep(max(0, interval - (time.monotonic() - started)))
+    # The lock is checked before every tick; a lost or unreachable database waits and takes the
+    # lock again in-process (no crash loop, 2026-12-01); another worker holding it still exits.
+    run_locked_loop(
+        lambda: cadence_worker_lock(settings.supabase_db_url, settings.db_pool_timeout_seconds),
+        run_tick,
+        settings.worker_poll_seconds,
+        service="worker",
+        logger=logging.getLogger(__name__),
+    )
 
 
 if __name__ == "__main__":

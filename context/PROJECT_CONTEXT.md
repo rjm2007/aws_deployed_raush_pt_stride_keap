@@ -3273,3 +3273,14 @@ From the breaker run (`Reference/SFTP/sftp-test-2026-12-01/breaker.md`). Code: `
   ValueError) on 2 separate ticks (`_crashes`, in memory, cleared when it loads or leaves the inbox); the first
   time it is skipped and the tick goes on, so a server-wide problem never empties the inbox into error.
   `own_id_ok` also checks `Patient Date Of Birth`.
+
+### 2026-12-01 — Single-instance workers ride out a database outage (demo, built, not deployed)
+
+- A 3-minute demo database outage made the cadence `worker` crash and restart 11 times: the per-loop lock
+  check raised (on purpose) and on restart taking the lock could not connect. New `locked_loop.run_locked_loop`
+  (used by `worker`, `keap-worker`, `sms-agent-worker`): a lost or unreachable database logs one
+  `worker_waiting_for_database` warning, waits 5 s doubling to 60 s and takes the lock again in-process
+  (`worker_lock_reacquired`). The lock is still checked before every tick, so no tick runs without it; another
+  worker holding the lock still stops the process. keap/sms-agent now also check the lock before each tick.
+  Their tick-failure log event is now `worker_tick_failed` with the service name. Sheet, booking and Stride
+  workers take no session lock connection and do not crash on an outage (unchanged). Tests in `tests/test_worker.py`.

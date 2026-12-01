@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 
 from .config import Settings, get_settings
 from .db import transaction
+from .locked_loop import run_locked_loop
 from .observability import WorkflowTrace, configure_logging
 from .services import keap_desired, keap_oauth
 from .services.keap_client import KeapClient, KeapRateLimited
@@ -208,16 +209,14 @@ def main() -> None:
         while True:
             write_heartbeat(enabled=False, state="switched_off")
             time.sleep(SWITCHED_OFF_HEARTBEAT_SECONDS)
-    with keap_worker_lock(settings.supabase_db_url, settings.db_pool_timeout_seconds):
-        while True:
-            started = time.monotonic()
-            try:
-                run_keap_sync_tick()
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "keap_worker_tick_failed", extra={"event": "keap_worker_tick_failed"}
-                )
-            time.sleep(max(0, settings.keap_sync_poll_seconds - (time.monotonic() - started)))
+    # Database outage: wait and take the lock again in-process (no crash loop, 2026-12-01).
+    run_locked_loop(
+        lambda: keap_worker_lock(settings.supabase_db_url, settings.db_pool_timeout_seconds),
+        run_keap_sync_tick,
+        settings.keap_sync_poll_seconds,
+        service=SERVICE,
+        logger=logging.getLogger(__name__),
+    )
 
 
 if __name__ == "__main__":

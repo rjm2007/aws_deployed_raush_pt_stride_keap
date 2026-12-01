@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 
 from .config import Settings, get_settings
 from .db import transaction
+from .locked_loop import run_locked_loop
 from .observability import WorkflowTrace, configure_logging
 from .providers import ProviderClients, ProviderError
 from .services import sms_inbound
@@ -458,19 +459,27 @@ def main() -> None:
             write_heartbeat(enabled=False, state="switched_off")
             time.sleep(SWITCHED_OFF_SECONDS)
     providers = ProviderClients(settings)
-    with sms_agent_worker_lock(settings.supabase_db_url, settings.db_pool_timeout_seconds):
-        next_heartbeat = 0.0
-        while True:
-            started = time.monotonic()
-            try:
-                counts = run_tick(providers, settings)
-            except Exception:  # the next tick retries
-                logger.exception("sms agent tick failed")
-                counts = {"processed": 0, "stuck": 0}
-            if time.monotonic() >= next_heartbeat:
-                write_heartbeat(enabled=True, **counts)
-                next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
-            time.sleep(max(0.0, settings.sms_agent_poll_seconds - (time.monotonic() - started)))
+    next_heartbeat = 0.0
+
+    def tick() -> None:
+        nonlocal next_heartbeat
+        try:
+            counts = run_tick(providers, settings)
+        except Exception:  # the next tick retries
+            logger.exception("sms agent tick failed")
+            counts = {"processed": 0, "stuck": 0}
+        if time.monotonic() >= next_heartbeat:
+            write_heartbeat(enabled=True, **counts)
+            next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
+
+    # Database outage: wait and take the lock again in-process (no crash loop, 2026-12-01).
+    run_locked_loop(
+        lambda: sms_agent_worker_lock(settings.supabase_db_url, settings.db_pool_timeout_seconds),
+        tick,
+        settings.sms_agent_poll_seconds,
+        service=SERVICE,
+        logger=logger,
+    )
 
 
 if __name__ == "__main__":
