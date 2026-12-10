@@ -3,6 +3,9 @@
     uv run --frozen python scripts/voice_tests/bench_booking.py                      # all cases, 3 models
     uv run --frozen python scripts/voice_tests/bench_booking.py --models gpt-5.6-terra --cases 4a 4b
     uv run --frozen python scripts/voice_tests/bench_booking.py --list
+    # Production test agent, its own tools only, each case twice (refuses if a tool points elsewhere):
+    python scripts/voice_tests/bench_booking.py --assistant 6522795f-0f92-4506-9128-dbe73c0ca4fd \
+        --tools-host rausch.aibolt.ai --models gpt-5.6-terra --repeat 2 --cases V1 V2
 
 How it works, per case and model:
 1. Creates one test lead in the database from .env (is_test, cadence paused, texts off).
@@ -15,6 +18,10 @@ How it works, per case and model:
 
 The lead-status tool needs a real call id, so in chat it answers with an error; the check only looks at
 whether the agent called it with the right values. The saved Vapi assistant is never changed.
+
+The tools are the saved assistant's (--assistant). Use --tools-host so the run stops before any chat
+when a tool would reach another server (the demo tools book in the Stride demo account). Each run
+records the Vapi chat cost and tokens it reports (the owner tracks test cost).
 """
 
 from __future__ import annotations
@@ -35,7 +42,15 @@ import httpx
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
-from cases import CASES, CASES_BY_ID, PATIENT_FIRST, TRANSFER, check_case, load_wait_messages
+from cases import (
+    CASES,
+    CASES_BY_ID,
+    PATIENT_FIRST,
+    TRANSFER,
+    check_case,
+    load_wait_messages,
+    set_therapists,
+)
 
 TOOLS_CONFIG = json.loads((ROOT / "config" / "vapi_booking_tools.json").read_text())
 ASSISTANT_ID = TOOLS_CONFIG["assistant_id"]
@@ -66,6 +81,29 @@ class Vapi:
                 return response.json()
             time.sleep(3 * (attempt + 1))
         raise RuntimeError(f"Vapi {method} {path} kept failing: {response.status_code}")
+
+
+def tool_hosts(vapi: Vapi, tool_ids: list[str]) -> dict[str, str]:
+    """Function tool name -> the host its server URL points at."""
+    from urllib.parse import urlparse
+
+    hosts = {}
+    for tool_id in tool_ids:
+        tool = vapi.request("GET", f"/tool/{tool_id}")
+        if tool.get("type") == "function":
+            name = (tool.get("function") or {}).get("name") or tool_id
+            hosts[name] = urlparse((tool.get("server") or {}).get("url") or "").netloc
+    return hosts
+
+
+def add_usage(total: dict, reply: dict) -> None:
+    """Add the cost and model tokens Vapi reports for one /chat reply."""
+    total["cost"] += float(reply.get("cost") or 0)
+    for item in reply.get("costs") or []:
+        if item.get("type") == "model":
+            total["prompt_tokens"] += int(item.get("promptTokens") or 0)
+            total["completion_tokens"] += int(item.get("completionTokens") or 0)
+            total["cached_tokens"] += int(item.get("cachedPromptTokens") or 0)
 
 
 def agent_assistant(base: dict, model: str) -> dict:
@@ -136,9 +174,12 @@ def run_case(vapi: Vapi, base: dict, model: str, case, variables_for, cleanup) -
     agent, patient = agent_assistant(base, model), patient_assistant(case, last_name, dob_words)
     opener = f"Hi, am I speaking with {PATIENT_FIRST} {last_name}?"
     transcript, agent_lines, tools, latencies = [("AGENT", opener)], [opener], [], []
+    usage = {"agent": dict.fromkeys(("cost", "prompt_tokens", "completion_tokens", "cached_tokens"), 0),
+             "patient": dict.fromkeys(("cost", "prompt_tokens", "completion_tokens", "cached_tokens"), 0)}
     agent_chat = patient_chat = None
     try:
         reply = vapi.request("POST", "/chat", json={"assistant": patient, "input": f"The phone rings. You answer and hear: \"{opener}\""})
+        add_usage(usage["patient"], reply)
         patient_chat = reply["id"]
         for _turn in range(MAX_TURNS):
             said = " ".join(m.get("content") or "" for m in reply.get("output", []) if m.get("role") == "assistant").strip()
@@ -154,6 +195,7 @@ def run_case(vapi: Vapi, base: dict, model: str, case, variables_for, cleanup) -
             started = time.time()
             answer = vapi.request("POST", "/chat", json=body)
             latencies.append(time.time() - started)
+            add_usage(usage["agent"], answer)
             agent_chat = answer["id"]
             lines, calls = parse_output(answer.get("output", []))
             for call in calls:
@@ -169,6 +211,7 @@ def run_case(vapi: Vapi, base: dict, model: str, case, variables_for, cleanup) -
             reply = vapi.request("POST", "/chat", json={
                 "assistant": patient, "previousChatId": patient_chat,
                 "input": " ".join(lines) or "(silence)"})
+            add_usage(usage["patient"], reply)
             patient_chat = reply["id"]
         error = None
     except Exception as exc:  # keep the run going; the case fails with the reason
@@ -182,7 +225,7 @@ def run_case(vapi: Vapi, base: dict, model: str, case, variables_for, cleanup) -
             "passed": sum(ok for _, ok, _ in checks), "total": len(checks),
             "turns": len(agent_lines), "latency_avg": sum(latencies) / len(latencies) if latencies else None,
             "latency_max": max(latencies) if latencies else None, "outcome": outcome,
-            "transcript": transcript, "expect": case.expect, "last_name": last_name}
+            "transcript": transcript, "expect": case.expect, "last_name": last_name, "usage": usage}
 
 
 def db_helpers(keep: bool):
@@ -194,6 +237,8 @@ def db_helpers(keep: bool):
     from psycopg.rows import dict_row
 
     from rpt_agent.config import get_settings
+    from rpt_agent.services.clinic_directory import load_directory
+    from rpt_agent.services.front_desk import front_desk_open_word
     from rpt_agent.services.slot_booking import call_case_variables
 
     conn_lock = threading.Lock()
@@ -216,10 +261,20 @@ def db_helpers(keep: bool):
                 (practice, name, first, last, f"+1555{random.randint(1000000, 9999999)}", dob, sheet_case),
             ).fetchone()["id"])
             case_variables = call_case_variables(conn, lead)
+            # Same clinic variables the cadence worker sends (worker.claim_jobs).
+            directory = load_directory(conn, practice)
+            clinic_variables = directory.call_variables("Laguna Niguel", sheet_case)
+            front_desk = front_desk_open_word(directory.clinic_or_default("Laguna Niguel"))
         return lead, {"lead_id": lead, "Patient_name": name, "patient_name": name, "call_attempt": "1",
                       "clinic_location": "Laguna Niguel", "case_name": sheet_case, "date_of_birth": dob,
                       "date_of_birth_spoken": datetime.strptime(dob, "%Y-%m-%d").strftime("%B %-d, %Y"),
-                      **case_variables}
+                      "booking_link": "", "day_offset": "0", "front_desk_open": front_desk,
+                      **case_variables, **clinic_variables}
+
+    def therapists() -> dict[str, str | None]:
+        with transaction() as conn:
+            rows = conn.execute("select display_name,gender from clinicians where is_active").fetchall()
+        return {row["display_name"]: row["gender"] for row in rows}
 
     def cleanup(lead_id: str) -> dict:
         with transaction() as conn:
@@ -237,7 +292,7 @@ def db_helpers(keep: bool):
                 conn.execute("delete from leads where id=%s and is_test", (lead_id,))
         return outcome
 
-    return variables_for, cleanup
+    return variables_for, cleanup, therapists
 
 
 def write_results(runs: list[dict], models: list[str], folder: Path) -> Path:
@@ -248,10 +303,10 @@ def write_results(runs: list[dict], models: list[str], folder: Path) -> Path:
     for case in CASES:
         cells = []
         for model in models:
-            run = next((r for r in runs if r["model"] == model and r["case"] == case.id), None)
-            if run:
-                mark = "✅" if run["passed"] == run["total"] else "❌"
-                cells.append(f"{mark} {run['passed']}/{run['total']}, {run['latency_avg'] or 0:.1f}s")
+            mine = [r for r in runs if r["model"] == model and r["case"] == case.id]
+            if mine:
+                cells.append(" ".join(f"{'✅' if r['passed'] == r['total'] else '❌'} {r['passed']}/{r['total']}"
+                                      for r in mine) + f", {sum(r['latency_avg'] or 0 for r in mine) / len(mine):.1f}s")
         if any(cells):
             md.append(f"| {case.id} {case.name} | " + " | ".join(cells) + " |")
     md.append("")
@@ -263,9 +318,13 @@ def write_results(runs: list[dict], models: list[str], folder: Path) -> Path:
             md.append(f"- **{model}**: {full}/{len(mine)} cases fully passed, "
                       f"avg reply {sum(lat) / len(lat) if lat else 0:.1f}s (chat time incl. tools)")
     md.append("")
+    cost = sum(r["usage"][side]["cost"] for r in runs for side in ("agent", "patient"))
+    md.append(f"- Vapi-reported chat cost: ${cost:.2f} for {len(runs)} runs (agent + simulated patient)")
+    md.append("")
     for run in runs:
-        md += [f"## {run['model']} — case {run['case']}: {run['case_name']}", "", f"**Expected:** {run['expect']}", "",
-               f"Outcome: {run['outcome']}", ""]
+        md += [f"## {run['model']} — case {run['case']} (run {run.get('repeat', 1)}): {run['case_name']}", "",
+               f"**Expected:** {run['expect']}", "", f"Outcome: {run['outcome']}", "",
+               f"Usage: {run['usage']}", ""]
         md += [f"- {'PASS' if ok else 'FAIL'} {name}" + (f" ({detail})" if detail and not ok else "")
                for name, ok, detail in run["checks"]]
         md += ["", "```"] + [f"{who:7} {text}" for who, text in run["transcript"]] + ["```", ""]
@@ -279,6 +338,9 @@ def main() -> None:
     parser.add_argument("--models", nargs="+", default=DEFAULT_MODELS)
     parser.add_argument("--cases", nargs="+", help="case ids, e.g. 1 4a 4e (default: all)")
     parser.add_argument("--keep", action="store_true", help="keep the test leads")
+    parser.add_argument("--assistant", default=ASSISTANT_ID, help="saved assistant whose tools are used")
+    parser.add_argument("--tools-host", help="stop unless every function tool points at this host")
+    parser.add_argument("--repeat", type=int, default=1, help="runs per case and model")
     parser.add_argument("--list", action="store_true", help="list the cases and exit")
     args = parser.parse_args()
     if args.list:
@@ -290,19 +352,27 @@ def main() -> None:
     from rpt_agent.config import get_settings
 
     vapi = Vapi(get_settings().vapi_api_key)
-    base = vapi.request("GET", f"/assistant/{ASSISTANT_ID}")
+    base = vapi.request("GET", f"/assistant/{args.assistant}")
+    hosts = tool_hosts(vapi, base["model"].get("toolIds", []))
+    print(f"Assistant {base.get('name')}: tools {hosts}")
+    if args.tools_host and any(host != args.tools_host for host in hosts.values()):
+        sys.exit(f"Stopped: a tool does not point at {args.tools_host}.")
     load_wait_messages(lambda path: vapi.request("GET", path), base["model"].get("toolIds", []))
-    variables_for, cleanup = db_helpers(args.keep)
+    variables_for, cleanup, therapists = db_helpers(args.keep)
+    set_therapists(therapists())
     runs: list[dict] = []
 
     def run_model(model: str) -> None:
         for case in cases:
-            log(f"[{model}] case {case.id} {case.name} …")
-            run = run_case(vapi, base, model, case, variables_for, cleanup)
-            runs.append(run)
-            failed = [name for name, ok, _ in run["checks"] if not ok]
-            log(f"[{model}] case {case.id}: {run['passed']}/{run['total']}"
-                + (f"  FAILED: {', '.join(failed)}" if failed else "  all checks passed"))
+            for repeat in range(1, args.repeat + 1):
+                log(f"[{model}] case {case.id} run {repeat} {case.name} …")
+                run = run_case(vapi, base, model, case, variables_for, cleanup)
+                run["repeat"] = repeat
+                runs.append(run)
+                failed = [name for name, ok, _ in run["checks"] if not ok]
+                cost = run["usage"]["agent"]["cost"] + run["usage"]["patient"]["cost"]
+                log(f"[{model}] case {case.id} run {repeat}: {run['passed']}/{run['total']}, ${cost:.3f}"
+                    + (f"  FAILED: {', '.join(failed)}" if failed else "  all checks passed"))
 
     with ThreadPoolExecutor(max_workers=len(args.models)) as pool:
         list(pool.map(run_model, args.models))

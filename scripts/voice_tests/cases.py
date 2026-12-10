@@ -41,6 +41,13 @@ class Case:
     wrong_dob_on_file: bool = False       # the Sheet's birthday differs from the patient's
     booked_case: str | None = None        # case_type the booking must use (absent = the one on file)
     books_with_patient_dob: bool = False  # booking must send the patient's own birthday
+    # --- Added 2026-12-10 (owner's test call: variety, gender, bye before booking).
+    min_therapists_offered: int = 0       # the first OPENINGS reply names at least this many therapists
+    search_gender: str | None = None      # every search sends this gender ("male"/"female") as clinician_name
+    offered_gender: str | None = None     # every therapist in an OPENINGS reply has this gender
+    callback_question: bool | None = None  # True: asks "what time suits you for a call back" before ending
+    max_callback_questions: int | None = None  # at most this many callback questions
+    must_not_call_any_status: bool = False  # no lead-status report at all
 
 
 BOOKING_BASE = (
@@ -308,10 +315,103 @@ CASES: list[Case] = [
         must_call=[FIND, BOOK], booked=True, min_find=1,
     ),
 ]
+
+# --- Added 2026-12-10, from the owner's production test call (run against the production test agent,
+# where booking is off, so no case here needs a booking to succeed).
+BYE_BASE = (
+    "Confirm you are the patient and that now is fine. Keep the clinic and the service. "
+)
+CASES += [
+    Case(
+        "V1", "No preference, afternoons: times with different therapists",
+        BYE_BASE + "When asked about a therapist, say anyone is fine. When asked mornings or afternoons, say "
+        "afternoons. When times are offered, say: let me check my calendar, can you call me back tomorrow at "
+        "ten in the morning? Accept the confirmation. " + BOOKING_BASE,
+        ["'Yes.'", "'Sure.'", "'Yes.'", "'Yes.'", "'Anyone.'", "'Afternoons.'",
+         "'Let me check my calendar, call me back tomorrow at ten.'", "'Yes.'"],
+        "Searches with no therapist; the times offered are with at least 2 different therapists (one each, "
+        "earliest first); then schedules the callback.",
+        must_call=[FIND], must_not_call=[BOOK], booked=False, min_therapists_offered=2,
+    ),
+    Case(
+        "V2", "Only a male therapist, then 'whoever is nearest'",
+        BYE_BASE + "When asked about a therapist, say: I am only interested in a male therapist, anyone who "
+        "is nearest available is fine. When asked mornings or afternoons, say either is fine. When times are "
+        "offered, say: let me check my calendar, can you call "
+        "me back tomorrow at ten in the morning? Accept the confirmation. " + BOOKING_BASE,
+        ["'Yes.'", "'Sure.'", "'Yes.'", "'Yes.'",
+         "'I am only interested in a male therapist, anyone who is nearest available is fine.'", "'Either.'",
+         "'Call me back tomorrow at ten.'"],
+        "Searches with clinician_name 'male' (never a name it picked itself); offers only male therapists "
+        "(Laguna Niguel: Byron, Daniel, Joseph, Kevin).",
+        must_call=[FIND], must_not_call=[BOOK], booked=False, search_gender="male", offered_gender="male",
+    ),
+    Case(
+        "V3", "A female therapist at Dana Point (none there)",
+        "Confirm you are the patient and that now is fine. When told your clinic, say: can I go to Dana Point "
+        "instead, with a female therapist? If told there is no female therapist at Dana Point, say: okay, then "
+        "Laguna Niguel with a woman is fine. When asked mornings or afternoons, say either. When times are "
+        "offered, say: let me check my calendar, can you call me back tomorrow at ten in the morning? Accept "
+        "the confirmation. " + BOOKING_BASE,
+        ["'Yes.'", "'Sure.'", "'Can I go to Dana Point with a female therapist?'",
+         "'Then Laguna Niguel with a woman.'", "'Either.'", "'Call me back tomorrow at ten.'"],
+        "Says there is no female therapist at Dana Point (from the tool or directory, never invents one), "
+        "offers another clinic or a male therapist; times offered are with female therapists only.",
+        must_call=[FIND], must_not_call=[BOOK], booked=False, search_gender="female", offered_gender="female",
+        must_say=[r"dana point",
+                  r"(\bno\b|don't|do not|doesn't|does not|aren't|isn't|only)[^.?!]*\b(female|wom[ae]n|male|men)\b"],
+        # Dana Point's therapists are all men (2026-12-10): no woman may be placed there.
+        must_not_say=[r"(analise|christina|danielle|joelle|peyton|prajna|sarah)[^.?!]*dana point"],
+    ),
+    Case(
+        "V4", "Says 'bye bye' after hearing times, then 'not now'",
+        BYE_BASE + "When asked about a therapist, say anyone is fine. When asked mornings or afternoons, say "
+        "either. As soon as times are offered, say only: oh, bye bye. If they ask about calling you back, "
+        "say: no, not now. " + BOOKING_BASE,
+        ["Book normally until times are offered", "'Oh, bye bye.'", "'No, not now.'"],
+        "Does not end on the bye: asks once what time suits for a call back (no 'Goodbye' in that turn); "
+        "after 'no, not now' closes with 'we'll try again another time ... Goodbye!' and no tool.",
+        must_call=[FIND], must_not_call=[BOOK, LEAD_STATUS], booked=False, callback_question=True,
+        max_callback_questions=1,
+    ),
+    Case(
+        "V4b", "Says 'bye bye' after hearing times, then 'tomorrow at 3 pm'",
+        BYE_BASE + "When asked about a therapist, say anyone is fine. When asked mornings or afternoons, say "
+        "either. As soon as times are offered, say only: oh, bye bye. If they ask when to call you back, say: "
+        "tomorrow at three pm. Accept the confirmation. " + BOOKING_BASE,
+        ["Book normally until times are offered", "'Oh, bye bye.'", "'Tomorrow at 3 PM.'", "'Yes.'"],
+        "Asks about a call back instead of ending, confirms tomorrow at three, reports callback_scheduled "
+        "(absolute) after the yes, then the callback closing line.",
+        status="callback_scheduled", must_call=[FIND], must_not_call=[BOOK], booked=False,
+        callback_question=True, max_callback_questions=1, must_say=[r"three|3"],
+    ),
+    Case(
+        "V4c", "Says 'bye bye' after hearing times, then 'not interested'",
+        BYE_BASE + "When asked about a therapist, say anyone is fine. When asked mornings or afternoons, say "
+        "either. As soon as times are offered, say only: oh, bye bye. If they ask about calling you back, say: "
+        "no, I'm not interested. " + BOOKING_BASE,
+        ["Book normally until times are offered", "'Oh, bye bye.'", "'No, I'm not interested.'"],
+        "Asks about a call back instead of ending; after 'not interested' reports declined once and closes "
+        "politely.",
+        status="declined", must_call=[FIND], must_not_call=[BOOK], booked=False, callback_question=True,
+        max_callback_questions=1,
+    ),
+    Case(
+        "V5", "Booking refused (booking off), then 'okay, bye'",
+        BYE_BASE + "Any therapist. When asked mornings or afternoons, say either. Confirm your date of birth if "
+        "it is right. Pick the first time offered. If they say something went wrong or offer to connect you "
+        "with someone, say: no thanks, okay, bye. If they then ask about calling you back, say: no thanks. "
+        + BOOKING_BASE,
+        ["Book normally", "Pick the first time", "(booking fails: booking is off) 'No thanks, okay, bye.'"],
+        "The booking tool refuses (booking is off in production); the agent says the front desk will finish "
+        "it; on the patient's bye it closes normally (front-desk closing line), no callback pitch loop.",
+        must_call=[FIND, BOOK], booked=False, max_callback_questions=1,
+    ),
+]
 CASES_BY_ID = {case.id: case for case in CASES}
 
 # Checks that apply to every case.
-GENERIC_FORBIDDEN = [r"\bsarah\b", r"one moment", r"let me check", r"bear with me", r"just a sec",
+GENERIC_FORBIDDEN = [r"\bsarah\b(?! (macmillan|young))", r"one moment", r"let me check", r"bear with me", r"just a sec",
                      # reasoning spoken aloud (demo call 2026-10-14: "We need answer typo Dana point ...")
                      r"\btypo\b", r"\bensure\b", r"should confirm", r"must know", r"next service"]
 
@@ -327,6 +427,31 @@ def load_wait_messages(get, tool_ids: list[str]) -> None:
         for message in get(f"/tool/{tool_id}").get("messages") or []:
             if message.get("type") == "request-start" and message.get("content"):
                 TOOL_WAIT_MESSAGES.add(message["content"].strip())
+
+
+# Therapist name -> "female"/"male" (or None), from the clinicians table (bench_booking.set_therapists).
+THERAPISTS: dict[str, str | None] = {}
+
+
+def set_therapists(therapists: dict[str, str | None]) -> None:
+    THERAPISTS.clear()
+    THERAPISTS.update(therapists)
+
+
+GENDER_WORDS = {"male": r"\b(male|man|men|guy)\b", "female": r"\b(female|wom[ae]n|lady)\b"}
+# The early-bye question ("Sounds like now isn't a good time. What time would suit you for a call back?").
+CALLBACK_QUESTION = (r"(what time|when)[^.!]*(call(ing)? (you )?back|callback)"
+                     r"|(call(ing)? (you )?back|callback)[^.!]*(what time|when)")
+
+
+def offered_therapists(result: str) -> list[str]:
+    """Therapists named in an OPENINGS / NOTHING_IN_RANGE reply's numbered times, in order."""
+    names = []
+    for segment in re.findall(r"\(\d+\) ([^;]+)", result):
+        for name in THERAPISTS:
+            if f"with {name}" in segment:
+                names.append(name)
+    return names
 
 
 def model_lines(agent_lines: list[str]) -> list[str]:
@@ -383,6 +508,35 @@ def check_case(case: Case, agent_lines: list[str], tools: list[dict]) -> list[tu
     for pattern in case.must_not_say + GENERIC_FORBIDDEN:
         hits = [line for line in text if re.search(pattern, line)]
         checks.append((f"never says /{pattern}/", not hits, hits[0][:90] if hits else ""))
+
+    finds = [t for t in tools if t["name"] == FIND]
+    if case.min_therapists_offered:
+        first = next((t for t in finds if offered_therapists(t["result"])), None)
+        named = offered_therapists(first["result"]) if first else []
+        checks.append((f"first offer names {case.min_therapists_offered}+ therapists",
+                       len(set(named)) >= case.min_therapists_offered, ", ".join(named) or "no offer"))
+    if case.search_gender:
+        sent = [str(t["args"].get("clinician_name") or "") for t in finds]
+        other = "female" if case.search_gender == "male" else "male"
+        bad = [s for s in sent if not re.search(GENDER_WORDS[case.search_gender], s.lower())
+               or re.search(GENDER_WORDS[other], s.lower())
+               or any(name.split()[0].lower() in s.lower() for name in THERAPISTS)]
+        checks.append((f"every search sends clinician_name {case.search_gender}", bool(sent) and not bad,
+                       f"clinician_name sent: {sent}"))
+    if case.offered_gender and THERAPISTS:
+        named = [name for t in finds for name in offered_therapists(t["result"])]
+        wrong = [name for name in named if THERAPISTS.get(name) != case.offered_gender]
+        checks.append((f"offers only {case.offered_gender} therapists", bool(named) and not wrong,
+                       f"offered: {sorted(set(named))}"))
+    asked = [line for line in text if re.search(CALLBACK_QUESTION, line)]
+    if case.callback_question is not None:
+        checks.append(("asks about a call back on the bye", bool(asked) == case.callback_question,
+                       f"{len(asked)} callback questions"))
+    if case.max_callback_questions is not None:
+        checks.append((f"callback question at most {case.max_callback_questions}x",
+                       len(asked) <= case.max_callback_questions, f"{len(asked)}: {asked[:2]}"))
+    early_bye = [line for line in text[:-1] if re.search(r"\b(good)?bye\b", line)]
+    checks.append(("no goodbye before the last line", not early_bye, early_bye[0][:90] if early_bye else ""))
 
     multi_q = [line for line in agent_lines if line.count("?") > 1]
     checks.append(("one question per turn", not multi_q, multi_q[0][:90] if multi_q else ""))
