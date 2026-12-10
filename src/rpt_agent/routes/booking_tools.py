@@ -92,6 +92,8 @@ async def find_slots_tool(request: Request):
             clinician_name=str(arguments.get("clinician_name") or "").strip() or None,
             location_name=str(arguments.get("location") or "").strip() or None,
             case_type_name=str(arguments.get("case_type") or "").strip() or None,
+            # Earliest times of different therapists (owner 2026-12-10); SMS keeps them in order.
+            spread=True,
         )
         trace.complete()
         return _reply(tool_call_id, message)

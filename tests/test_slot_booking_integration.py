@@ -228,6 +228,36 @@ def test_find_offers_three_nearest_distinct_times_and_remembers_them(env):
                    lead)["n"] == 3
 
 
+def test_find_offers_another_therapist_before_a_third_time_of_the_same_one(env):
+    """Owner's test call 2026-12-10 (real SQL): two of Prajna's times were offered while another
+    therapist was free; now each therapist's earliest time comes first."""
+    open_days(env, c5981={DAY1: ["09:00:00", "10:00:00", "11:00:00"]},
+              c5982={DAY1: ["13:00:00"]})
+    env.sync()
+    lead = env.lead()
+    message = env.find(lead, spread=True)
+    assert "9:00 AM with Thao Nguyen" in message and "1:00 PM with Alan Rome" in message
+    assert "10:00 AM with Thao Nguyen" in message and "11:00 AM" not in message
+    named = env.find(lead, clinician_name="Thao", call_id="call-2", spread=True)
+    assert "11:00 AM" in named and "Alan" not in named
+
+
+def test_other_times_mix_therapists_on_a_voice_call_only(env):
+    """NOT_AVAILABLE's other times: spread on a voice call; the SMS agent keeps them in order,
+    as its "anything else?" search starts after the last time listed (breaker 2026-12-10)."""
+    open_days(env, c5981={DAY1: ["09:00:00", "10:00:00", "11:00:00"]},
+              c5982={DAY1: ["13:00:00"]})
+    env.sync()
+    lead = env.lead()
+    voice = env.book(lead, date=DAY1, time="3 PM")
+    assert voice.startswith("NOT_AVAILABLE") and "1:00 PM with Alan Rome" in voice
+    assert "11:00 AM" not in voice
+    text = slot_booking.book_slot(env.trace, lead_id=lead, call_id=f"sms:{lead}",
+                                  arguments={**PATIENT, "date": DAY1, "time": "3 PM"},
+                                  providers=env.stride, settings=env.settings(), source="sms")
+    assert text.startswith("NOT_AVAILABLE") and "11:00 AM" in text and "Alan" not in text
+
+
 def test_find_by_therapist_and_unknown_therapist(env):
     open_days(env, c5981={DAY1: ["09:00:00"]}, c5982={DAY1: ["13:00:00"]})
     env.sync()

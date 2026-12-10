@@ -10,6 +10,7 @@ client's list ──> booking_locations, case_types, clinicians, clinician_assig
 booking-worker ──Stride availability, 90 days in 31-day chunks──> availability_slots
                (chunk 0 every 5 min, later chunks every 30 min and on a new day)
 Vapi find_slots ──> lead's location + case type ──> clinicians ──> 3 nearest open slots (slot_offers)
+               (voice: earliest time of up to 3 different therapists first; SMS: 3 earliest in order)
 Vapi book_appointment ──> hold slot ──> live re-check ──> patient ──> case ──> appointment ──> booked
 ```
 

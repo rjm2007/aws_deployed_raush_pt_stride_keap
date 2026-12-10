@@ -63,6 +63,8 @@ TIME_OF_DAY = {
     "evening": (clock_time(17, 0), clock_time(23, 59, 59)),
 }
 OFFER_COUNT = 3
+# Rows read per therapist when offers are spread over therapists (search_slots `spread`).
+SPREAD_ROWS_PER_THERAPIST = 10
 # A booking may use any slot this call was offered within this window.
 OFFER_MEMORY = timedelta(minutes=60)
 # A text conversation is slow: the patient may answer the offered times hours later (SMS agent plan
@@ -801,14 +803,24 @@ def search_slots(
     clinician_ids: list[int],
     time_of_day: str | None = None,
     limit: int = OFFER_COUNT,
+    spread: bool = False,
 ) -> list[dict[str, Any]]:
+    """The nearest open times, one per start time. `spread` (times offered on a voice call, owner
+    2026-12-10: all three offers were Prajna's while others were free): the earliest time of each
+    different therapist first, then a second time from the same therapist only to make up the
+    count. A pool of one therapist (a name asked for) gets their nearest times, as before."""
     earliest = context.now_local + timedelta(minutes=context.settings.booking_min_notice_minutes)
     if context.offered_until is not None:
         earliest = max(earliest, context.offered_until + timedelta(seconds=1))
     window = TIME_OF_DAY.get(time_of_day or "")
     rows = conn.execute(
-        "select s.id,s.clinician_id,s.local_date,s.local_time,s.start_utc,s.end_utc,s.timezone,"
-        "c.display_name,c.stride_user_id from availability_slots s "
+        # per_therapist caps each therapist's rows, so with `spread` one busy therapist's many
+        # times cannot fill the 60 rows read and hide the others' earliest times.
+        "select id,clinician_id,local_date,local_time,start_utc,end_utc,timezone,display_name,"
+        "stride_user_id from (select s.id,s.clinician_id,s.local_date,s.local_time,s.start_utc,"
+        "s.end_utc,s.timezone,c.display_name,c.stride_user_id,"
+        "row_number() over (partition by s.clinician_id order by s.start_utc) as per_therapist "
+        "from availability_slots s "
         "join clinicians c on c.id=s.clinician_id "
         "where s.booking_location_id=%s and s.duration_minutes=%s and s.status='open' "
         "and s.clinician_id = any(%s) and s.start_utc>=%s and s.local_date between %s and %s "
@@ -822,26 +834,38 @@ def search_slots(
         "and h.status='active' and h.expires_at>now()) "
         "and not exists(select 1 from availability_slots b where b.clinician_id=s.clinician_id "
         "and b.status='booked' and b.start_utc<s.end_utc and b.end_utc>s.start_utc) "
-        "and " + NOT_ON_HOLIDAY_SQL + " "
-        "order by s.start_utc,c.display_name limit 60",
+        "and " + NOT_ON_HOLIDAY_SQL + ") found where per_therapist<=%s "
+        "order by start_utc,display_name limit 60",
         (
             context.location["id"], context.case_type["duration_minutes"], clinician_ids,
             earliest.astimezone(UTC), start, end,
             window[0] if window else None, window[0] if window else None,
             window[1] if window else None, window[1] if window else None,
+            SPREAD_ROWS_PER_THERAPIST if spread else 60,
         ),
     ).fetchall()
     # Several clinicians often share a start time; offer distinct times.
     seen: set[datetime] = set()
-    picked = []
-    for row in rows:
-        if row["start_utc"] in seen:
-            continue
+    picked: list[dict[str, Any]] = []
+
+    def take(row) -> None:
         seen.add(row["start_utc"])
         picked.append(row)
+
+    if spread:
+        therapists: set[Any] = set()
+        for row in rows:
+            if len(picked) == limit:
+                break
+            if row["clinician_id"] not in therapists and row["start_utc"] not in seen:
+                therapists.add(row["clinician_id"])
+                take(row)
+    for row in rows:
         if len(picked) == limit:
             break
-    return picked
+        if row["start_utc"] not in seen:
+            take(row)
+    return sorted(picked, key=lambda row: row["start_utc"])
 
 
 def _remember_offers(conn, call_key: str, context: BookingContext, slots: list[dict]) -> None:
@@ -900,7 +924,11 @@ def find_slots(
     same_day_first: bool = False,
     after: clock_time | None = None,
     forward_first: bool = False,
+    spread: bool = False,
 ) -> str:
+    """`spread` (voice agent only, owner 2026-12-10): the times offered are the earliest of
+    different therapists (search_slots). The SMS agent leaves it off: its "anything else?" search
+    starts after the last time it listed, so its offers must be the earliest times with no gaps."""
     settings = settings or get_settings()
     providers = providers or _fast_providers(settings)
     if time_of_day and time_of_day not in TIME_OF_DAY:
@@ -922,11 +950,12 @@ def find_slots(
         stale = stale_chunks(context, needed)
         if not stale:
             return _offer(trace, conn, context, call_key, search, time_of_day, clinician_name, when,
-                          same_day_first=same_day_first, forward_first=forward_first)
+                          same_day_first=same_day_first, forward_first=forward_first,
+                          spread=spread)
     refresh_cache(trace, context, providers, stale)
     with transaction() as conn:
         return _offer(trace, conn, context, call_key, search, time_of_day, clinician_name, when,
-                      same_day_first=same_day_first, forward_first=forward_first)
+                      same_day_first=same_day_first, forward_first=forward_first, spread=spread)
 
 
 def find_slots_readonly(
@@ -942,6 +971,7 @@ def find_slots_readonly(
     same_day_first: bool = False,
     after: clock_time | None = None,
     forward_first: bool = False,
+    spread: bool = False,
 ) -> str:
     """find_slots for the SMS agent's test chat: the same search and reply on the cached openings,
     but nothing is remembered and Stride is never called (the sandbox writes nothing)."""
@@ -953,7 +983,7 @@ def find_slots_readonly(
         return search
     _only_after(context, search, when, after)
     return _offer(trace, conn, context, None, search, time_of_day, clinician_name, when,
-                  same_day_first=same_day_first, forward_first=forward_first)
+                  same_day_first=same_day_first, forward_first=forward_first, spread=spread)
 
 
 def _only_after(context: BookingContext, search: _Search, when: str,
@@ -1052,7 +1082,7 @@ def _too_far_note(asked: str, booking_end: date) -> str:
 def _offer(
     trace: WorkflowTrace, conn, context: BookingContext, call_key: str | None, search: _Search,
     time_of_day: str | None, clinician_name: str | None, when: str, *, same_day_first: bool = False,
-    forward_first: bool = False,
+    forward_first: bool = False, spread: bool = False,
 ) -> str:
     """The reply to a search; `call_key` None = read-only (the SMS test chat): nothing remembered.
 
@@ -1080,7 +1110,7 @@ def _offer(
     limits = f" {_today_note(context)}" if too_far or not named else ""
     if not too_far:
         slots = search_slots(conn, context, start=start, end=min(end, horizon_end),
-                             clinician_ids=ids, time_of_day=time_of_day)
+                             clinician_ids=ids, time_of_day=time_of_day, spread=spread)
         if slots:
             if call_key is not None:
                 _remember_offers(conn, call_key, context, slots)
@@ -1106,7 +1136,7 @@ def _offer(
     for since, until, wanted_time, label in tries:
         if since <= until:
             later = search_slots(conn, context, start=since, end=until, clinician_ids=ids,
-                                 time_of_day=wanted_time)
+                                 time_of_day=wanted_time, spread=spread)
         if later:
             break
     note = _too_far_note(asked or _spoken_date(start), horizon_end) + " " if too_far else ""
@@ -1333,13 +1363,13 @@ def open_slot(conn, context: BookingContext, call_key: str, wanted_date: date,
 
 
 def alternatives(trace: WorkflowTrace, context: BookingContext, call_key: str | None,
-                 day: date, clinician_name: str | None = None) -> str:
+                 day: date, clinician_name: str | None = None, *, spread: bool = False) -> str:
     """Other openings from that day on; `call_key` None = read-only (nothing remembered)."""
-    return _alternatives(trace, context, call_key, day, clinician_name)
+    return _alternatives(trace, context, call_key, day, clinician_name, spread=spread)
 
 
 def _alternatives(trace: WorkflowTrace, context: BookingContext, call_key: str | None,
-                  day: date, clinician_name: str | None = None) -> str:
+                  day: date, clinician_name: str | None = None, *, spread: bool = False) -> str:
     horizon_end = _search_limit(context, day)
     too_far = (_too_far_note(_spoken_date(day), horizon_end) + " "
                if day > _booking_end(context) else "")
@@ -1359,11 +1389,12 @@ def _alternatives(trace: WorkflowTrace, context: BookingContext, call_key: str |
     ids = [c["id"] for c in (pool or context.clinicians)]
     with transaction() as conn:
         slots = [] if too_far else search_slots(conn, context, start=max(day, today),
-                                                end=horizon_end, clinician_ids=ids)
+                                                end=horizon_end, clinician_ids=ids, spread=spread)
         if not slots and day > today:
             # Nothing on or after that day: the nearest times from today (it said "no other
             # openings soon" while earlier days were open, QA 2026-10-22).
-            slots = search_slots(conn, context, start=today, end=horizon_end, clinician_ids=ids)
+            slots = search_slots(conn, context, start=today, end=horizon_end, clinician_ids=ids,
+                                 spread=spread)
         if slots and call_key is not None:
             _remember_offers(conn, call_key, context, slots)
     if not slots:
@@ -1632,6 +1663,12 @@ def book_slot(
     deadline = _deadline or _Deadline(settings)
     # "voice" = a patient was told the front desk will take care of it (voice call or text).
     voice = source in PATIENT_TOLD_SOURCES
+    # Other times after TAKEN / NOT_AVAILABLE mix therapists on a voice call only (find_slots).
+    voice_call = source == "voice_agent"
+
+    def other_times() -> str:
+        return _alternatives(trace, context, call_key, wanted_date, clinician_name,
+                             spread=voice_call)
 
     def again() -> str:
         return book_slot(trace, lead_id=lead_id, call_id=call_id, arguments=arguments,
@@ -1680,7 +1717,7 @@ def book_slot(
     if slot is None:
         return (
             f"NOT_AVAILABLE: {_spoken_time(wanted_time)} on {_spoken_date(wanted_date)} is not "
-            f"an open time. {_alternatives(trace, context, call_key, wanted_date, clinician_name)}"
+            f"an open time. {other_times()}"
         )
 
     # 1. Hold the slot and open the booking record (one transaction).
@@ -1773,7 +1810,7 @@ def book_slot(
     if taken:
         return (
             f"TAKEN: someone is booking {_spoken_time(wanted_time)} on {_spoken_date(wanted_date)} "
-            f"right now. {_alternatives(trace, context, call_key, wanted_date, clinician_name)}"
+            f"right now. {other_times()}"
         )
     hold_id = hold["id"]
     trace.log("slot_held", appointment_id=appointment_id, slot_id=slot["id"])
@@ -1790,7 +1827,7 @@ def book_slot(
         if give_up("failed", error, gone=True) and voice:
             _flag_not_made(lead_id, "time taken while the caller waited", by_text=source == "sms")
         return ("TAKEN: that time was just taken. "
-                f"{_alternatives(trace, context, call_key, wanted_date, clinician_name)}")
+                f"{other_times()}")
 
     def follow_up(error: str, why: str) -> str:
         give_up("failed", error)

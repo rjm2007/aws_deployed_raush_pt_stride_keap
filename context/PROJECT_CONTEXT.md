@@ -3290,3 +3290,24 @@ From the breaker run (`Reference/SFTP/sftp-test-2026-12-01/breaker.md`). Code: `
   (`check=ConnectionPool.check_connection`, `db.py`) and is checked once when the lock is re-taken, so
   connections pooled before the outage do not fail the first ticks. The lock connection must be a direct /
   session Postgres connection, never a transaction-mode pooler (port 6543).
+
+### 2026-12-10 — Booking agent: offers from different therapists, gender kept with "anyone", callback on an early bye (built, not deployed)
+
+From the owner's test call on the production test agent. Code: `services/slot_booking.py`, `routes/booking_tools.py`;
+prompt: `config/vapi_booking_assistant_prompt.md`, tool text: `config/vapi_booking_tools.json`.
+- Variety: `search_slots(spread=True)` takes the earliest time of each different therapist first (up to 3,
+  earliest first) and a second time of one therapist only to make up the count; it reads at most 10 rows per
+  therapist. Only the voice path spreads (`find_slots(spread=True)` from the find-slots route; `book_slot` other
+  times for `source="voice_agent"`). The SMS agent keeps the 3 earliest in order, because its "anything else?"
+  search starts after the last time it listed (breaker: spread there skipped times for good). The staff
+  calendar is unchanged. Known gap (also before): two therapists at one start time, the first by name gets it.
+- Gender: a gender plus "anyone"/"nearest" is searched as `clinician_name`="male"/"female", never a name Elliot
+  picks; "anyone" later drops a name but keeps a gender; the tool-reply gender line now says the same.
+- Bye before booking (step 3 only; step 2 keeps its busy line): Elliot asks once "Sounds like now isn't a good
+  time. What time would suit you for a call back?" (no "Goodbye": both assistants' endCallPhrases are
+  "Goodbye." / "Goodbye"), a time given goes straight to Callback, a plain no ends with no tool, a clear "not
+  interested" is declined.
+- Tests: `test_offer_variety.py`, `test_booking_prompt_bye_and_gender.py`, two in `test_slot_booking_integration.py`.
+- Not yet: Vapi PATCH of assistants 7e4d63e1 (demo) and 6522795f (production test agent) and of the find_slots
+  tool description; the live assistants run an older prompt (2026-11-09), so the PATCH also brings the screener
+  and Clinic directory changes. Chat simulations before any call.

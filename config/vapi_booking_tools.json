@@ -57,7 +57,7 @@
               "type": "string"
             },
             "clinician_name": {
-              "description": "Only if the patient asked for a particular therapist: the name they said, for example 'Thao' or 'Dr. Rome'.",
+              "description": "Only if the patient asked for a particular therapist or a female or male therapist: the name they said, for example 'Thao' or 'Dr. Rome', or 'female' / 'male' (also when they then say anyone of that gender is fine; never a name you picked yourself).",
               "type": "string"
             }
           },
