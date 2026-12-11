@@ -19,7 +19,7 @@ Vapi book_appointment ──> hold slot ──> live re-check ──> patient �
 | Table | One row per | Links |
 | --- | --- | --- |
 | `booking_locations` | clinic as leads name it, e.g. `Laguna Niguel` → Stride location id + timezone | |
-| `case_types` | e.g. `Physical Therapy`, `Physical Therapy - Pelvic`: Stride appointment type, visit minutes, one default | |
+| `case_types` | e.g. `Physical Therapy Evaluation`, `Pelvic Health Evaluation - Female` / `- Male`: Stride appointment type, visit minutes, aliases, one default | |
 | `clinicians` | Stride user we book for | |
 | `clinician_assignments` | clinician sees case type at location (from the client) | clinician, location, case type |
 | `availability_slots` | open Stride slot: clinician + location + minutes + start; `open` / `gone` / `booked` | clinician, location |
@@ -28,8 +28,20 @@ Vapi book_appointment ──> hold slot ──> live re-check ──> patient �
 | `slot_holds` | slot reserved while booking; one active per slot (unique index), 5-minute expiry | slot, lead |
 | `appointments` (+ columns) | the booking record: `slot_id`, `slot_hold_id`, `case_type_id`, `booking_location_id`, `stride_case_id`, `call_id` | |
 
-A lead's `location` matches `booking_locations.name`; its `lead_type` matches `case_types.name`,
-otherwise the default case type is used.
+A lead's `location` matches `booking_locations.name`. The service (`case_type` said on the call, else the
+lead's `lead_type` from the Sheet) is found in this order (`slot_booking.CONTEXT_SQL`, same rule in
+`clinic_directory.Directory.service`):
+1. a `case_types.name` or one of its `aliases` (`ortho`, `female pelvic floor`);
+2. a unique partial match of the name (`female` → `... - Female`);
+3. a case with a word starting "pelvic" (2026-12-11, `pelvic floor`, `pelvic PT`; not "pelvis"): only a
+   service named pelvic, the other gender's left out when the case names one. One fit = that service,
+   several = `WHICH_SERVICE` (ask female or male), none = `UNKNOWN_SERVICE`. Never the default;
+4. the Sheet's case only: the default case type, unless the case fits several names (`pelvic` →
+   `WHICH_SERVICE`). A service said on the call that matches nothing gets `UNKNOWN_SERVICE`.
+
+`find_slots` / `book_appointment` with no `case_type` for a lead whose case fits several services use the
+service offered on this call (`slot_offers`); a bare gender word (`male`, `men`) as `case_type` for a pelvic
+lead picks that pelvic evaluation (2026-12-11).
 
 ## Tools (Vapi custom tools, `POST`, Vapi auth)
 

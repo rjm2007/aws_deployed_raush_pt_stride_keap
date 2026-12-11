@@ -3311,3 +3311,27 @@ prompt: `config/vapi_booking_assistant_prompt.md`, tool text: `config/vapi_booki
 - Not yet: Vapi PATCH of assistants 7e4d63e1 (demo) and 6522795f (production test agent) and of the find_slots
   tool description; the live assistants run an older prompt (2026-11-09), so the PATCH also brings the screener
   and Clinic directory changes. Chat simulations before any call.
+
+### 2026-12-11 — A pelvic case is never general Physical Therapy (built, not deployed)
+
+Production chat simulation 4h: a lead whose Sheet case was "Pelvic floor" matched no service name or alias,
+fell back to the default service (Physical Therapy Evaluation) and Elliot offered an orthopedic therapist.
+- Rule (`clinic_directory.pelvic_fits`, same rule in `slot_booking.CONTEXT_SQL`'s `pelvic_fit` CTE): a case
+  with a word starting "pelvic" ("pelvic floor", "pelvic PT"; not "pelvis", a bone: general PT as before) that names no service exactly can only
+  be a service whose name has one; a gender word ("female", "women's", "male", "men's") drops the other
+  gender's evaluation. One fit = that service, several = WHICH_SERVICE (Elliot asks female or male, as for
+  "pelvic"), none = UNKNOWN_SERVICE. Never the default.
+- Same rule in the directory (`Directory.service` / `ambiguous`): Sheet Start / Restart refuses "Pelvic floor"
+  with "pick one from the Case drop-down"; `clinic_therapists` for an unclear pelvic case lists only the pelvic
+  therapists (was every therapist at the clinic; also for a plain "pelvic" case). `call_case_variables` gives an
+  empty `case_type` for it, as for "pelvic". A pelvic case no pelvic service fits: nobody listed, Sheet Start refused.
+- Breaker fixes (`slot_booking.load_context` / `_picked_service`, `call_key` from find_slots and book_slot): a
+  tool call with no `case_type` for such a lead uses the service offered on this call (the prompt books with
+  "never case_type"; it asked female or male again); a bare "male" / "men" as `case_type` for a pelvic lead
+  picks the male evaluation (was WHICH_SERVICE again / UNKNOWN_SERVICE).
+- Unchanged: exact names and aliases, "ortho", an empty case and an unknown non-pelvic Sheet case (still the
+  default, the practice's catch-all service).
+- Tests: `test_pelvic_case.py`, seven in `test_therapist_gender_integration.py`. Voice cases: 4h checks a pelvic
+  search (`pelvic_only`, any reply that lists times, and a booking reply that is not WHICH_SERVICE) instead of
+  the old demo name, new 4j; the "Sarah" check only applies where no real
+  therapist is called Sarah.

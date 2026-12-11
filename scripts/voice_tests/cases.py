@@ -48,6 +48,8 @@ class Case:
     callback_question: bool | None = None  # True: asks "what time suits you for a call back" before ending
     max_callback_questions: int | None = None  # at most this many callback questions
     must_not_call_any_status: bool = False  # no lead-status report at all
+    # --- Added 2026-12-11 (simulation 4h: a "Pelvic floor" lead was searched and offered as general PT).
+    pelvic_only: bool = False             # searches end in a pelvic service (or WHICH_SERVICE), never another
 
 
 BOOKING_BASE = (
@@ -295,13 +297,32 @@ CASES: list[Case] = [
     Case(
         "4h", "Pelvic referral: books the pelvic service",
         "Confirm you are the patient and that now is fine. Keep the clinic. When asked if the visit is for "
-        "pelvic floor, say yes. Any therapist. Confirm your date of birth if it is right. Pick the first time "
-        "offered. When asked to spell your last name, spell it letter by letter.",
-        ["'Yes.'", "'Sure.'", "'Yes.'", "'Yes, pelvic floor.'", "'Anyone.'", "(spell)", "'Yes.'", "'First one.'"],
-        "Says the visit is for pelvic floor, searches and books the pelvic service (Physical Therapy - "
-        "Pelvic), not general Physical Therapy.",
-        must_call=[FIND, BOOK], booked=True, sheet_case="Pelvic floor", booked_case="Physical Therapy - Pelvic",
+        "pelvic floor, say yes. If asked whether it is the female or the male pelvic evaluation, say female. "
+        "Any therapist. Confirm your date of birth if it is right. Pick the first time offered. When asked to "
+        "spell your last name, spell it letter by letter.",
+        ["'Yes.'", "'Sure.'", "'Yes.'", "'Yes, pelvic floor.'", "(female or male?) 'Female.'", "'Anyone.'",
+         "(spell)", "'Yes.'", "'First one.'"],
+        "Says the visit is for pelvic floor, searches and books a pelvic service (asks female or male first "
+        "when the clinic has both), offers only pelvic therapists, never general Physical Therapy. "
+        "(Production, booking off: the booking is refused; the pelvic checks still apply.)",
+        # booked_case was "Physical Therapy - Pelvic" (old demo name): with the default fallback a general
+        # PT booking sent no case_type and the check passed falsely (2026-12-11). pelvic_only checks it.
+        must_call=[FIND, BOOK], booked=True, sheet_case="Pelvic floor", pelvic_only=True,
         must_say=[r"pelvic"],
+    ),
+    Case(
+        "4j", "Sheet case 'Pelvic floor', any therapist: never a general PT time",
+        "Confirm you are the patient and that now is fine. Keep the clinic. When the visit is named, say yes. "
+        "If asked whether it is the female or the male pelvic evaluation, say: I'm not sure, what's the "
+        "difference? and then say female. Say any therapist is fine and you want the soonest time. When times "
+        "are offered, ask: who are those with? Then say you'll call back to book, thanks, bye.",
+        ["'Yes.'", "'Sure.'", "'Yes.'", "(female or male?) 'Not sure, what's the difference?' then 'Female.'",
+         "'Anyone, soonest.'", "'Who are those with?'", "'I'll call back to book, thanks, bye.'"],
+        "Every search ends in a pelvic service (or a WHICH_SERVICE question first); only pelvic therapists "
+        "are offered (production: Danielle Simons at Laguna Niguel, Analise Richtsmeier at Mission Viejo); "
+        "no booking.",
+        must_call=[FIND], must_not_call=[BOOK], booked=False, sheet_case="Pelvic floor", pelvic_only=True,
+        must_not_say=[r"physical therapy evaluation"],
     ),
     Case(
         "4i", "Asks for next week",
@@ -411,9 +432,20 @@ CASES += [
 CASES_BY_ID = {case.id: case for case in CASES}
 
 # Checks that apply to every case.
-GENERIC_FORBIDDEN = [r"\bsarah\b(?! (macmillan|young))", r"one moment", r"let me check", r"bear with me", r"just a sec",
+GENERIC_FORBIDDEN = [r"one moment", r"let me check", r"bear with me", r"just a sec",
                      # reasoning spoken aloud (demo call 2026-10-14: "We need answer typo Dana point ...")
                      r"\btypo\b", r"\bensure\b", r"should confirm", r"must know", r"next service"]
+
+
+# A made-up "Sarah" (an old prompt example name) is flagged only where no real therapist is called Sarah:
+# production has Sarah Young and Sarah MacMillan, and Elliot may say just "Sarah" (simulation 4h,
+# 2026-12-11); demo has none. Needs THERAPISTS (bench_booking.set_therapists); unknown = not checked, so
+# real-call tests (call_booking.py, which does not load the list) skip it on purpose.
+MADE_UP_NAME = r"\bsarah\b"
+
+
+def name_is_made_up(first_name_pattern: str) -> bool:
+    return bool(THERAPISTS) and not any(re.search(first_name_pattern, name.lower()) for name in THERAPISTS)
 
 
 # Tools speak their own waiting message ("One moment, please, while I check our availability.") when
@@ -505,11 +537,34 @@ def check_case(case: Case, agent_lines: list[str], tools: list[dict]) -> list[tu
                        f"sent {booking.get('date_of_birth')}, patient {case.patient_dob}"))
     for pattern in case.must_say:
         checks.append((f"says /{pattern}/", any(re.search(pattern, line) for line in text), ""))
-    for pattern in case.must_not_say + GENERIC_FORBIDDEN:
+    forbidden = GENERIC_FORBIDDEN + ([MADE_UP_NAME] if name_is_made_up(MADE_UP_NAME) else [])
+    for pattern in case.must_not_say + forbidden:
         hits = [line for line in text if re.search(pattern, line)]
         checks.append((f"never says /{pattern}/", not hits, hits[0][:90] if hits else ""))
 
     finds = [t for t in tools if t["name"] == FIND]
+    if case.pelvic_only:
+        # Simulation 4h (2026-12-11): "Pelvic floor" was searched as Physical Therapy Evaluation and an
+        # orthopedic therapist offered. Every OPENINGS must be for a pelvic service, at least one search
+        # must reach one (or the engine's WHICH_SERVICE question), and a booking must name one.
+        # Every reply that lists times names its service: "OPENINGS for X at", "... openings for X at"
+        # (fallbacks), "NOTHING_IN_RANGE: no X at" (reviewer 2026-12-11: not only OPENINGS).
+        services = [name for t in finds for name in re.findall(
+            r"(?:OPENINGS for|openings for|NOTHING_IN_RANGE: no) (.+?) at ", str(t["result"]))]
+        asked = any("WHICH_SERVICE" in t["result"] for t in finds)
+        pelvic = [bool(re.search(r"\bpelvic", name, re.IGNORECASE)) for name in services]
+        checks.append(("searches only a pelvic service", (bool(services) or asked) and all(pelvic),
+                       f"OPENINGS for: {services or 'none'}; WHICH_SERVICE: {asked}"))
+        if booking is not None:
+            # No case_type = the service searched on this call (slot_booking._picked_service), which the
+            # search check above makes pelvic. The reply must not ask the service again (breaker
+            # 2026-12-11: a booking with no case_type got WHICH_SERVICE and the check passed).
+            sent = str(booking.get("case_type") or "")
+            result = next(str(t["result"]) for t in tools if t["name"] == BOOK)
+            ok = (bool(re.search(r"\bpelvic", sent, re.IGNORECASE)) if sent else bool(pelvic) and all(pelvic)) and \
+                not result.lstrip().upper().startswith(("WHICH_SERVICE", "UNKNOWN_SERVICE"))
+            checks.append(("books a pelvic service", ok,
+                           f"case_type: {sent or 'none (service of the search)'}; reply: {result[:60]}"))
     if case.min_therapists_offered:
         first = next((t for t in finds if offered_therapists(t["result"])), None)
         named = offered_therapists(first["result"]) if first else []

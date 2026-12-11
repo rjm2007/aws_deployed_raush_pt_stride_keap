@@ -138,3 +138,97 @@ def test_a_therapist_at_another_clinic_is_offered_there(env):
     assert "Offer: Dana Point with Nora Diaz, a therapist here, or the front desk." in reply
     assert env.find(env.lead(), clinician_name="Maria").startswith(
         "NO_SUCH_THERAPIST: no therapist named Maria")
+
+
+# --- a pelvic case is never general Physical Therapy (simulation 4h, 2026-12-11) --------------
+
+def pelvic_pair(env):
+    add_service(env, "Pelvic Health Evaluation - Male", 30, 5981)
+    add_service(env, "Pelvic Health Evaluation - Female", 45, 5982)
+
+
+@pytest.mark.parametrize("case", ["Pelvic floor", "pelvic PT", "Pelvic Health"])
+def test_sheet_case_pelvic_floor_asks_which_never_the_default(env, case):
+    # Was the default Physical Therapy search, an orthopedic therapist offered.
+    pelvic_pair(env)
+    lead = env.lead(lead_type=case)
+    with pytest.raises(ValueError, match="WHICH_SERVICE: .* could be Pelvic Health Evaluation - "
+                                         "Female or Pelvic Health Evaluation - Male"):
+        env.find(lead)
+    assert slot_booking.call_case_variables(env.db, lead)["case_type"] == ""
+
+
+def test_a_pelvic_case_naming_a_gender_searches_that_pelvic_service(env):
+    pelvic_pair(env)
+    open_days(env, c5981={DAY1: ["09:00:00"]}, c5982={DAY1: ["10:00:00"]})
+    env.sync()
+    lead = env.lead(lead_type="Pelvic floor - female")
+    offer = env.find(lead)
+    assert offer.startswith("OPENINGS for Pelvic Health Evaluation - Female") and "Alan Rome" in offer
+    assert slot_booking.call_case_variables(env.db, lead)["case_type"] == \
+        "Pelvic Health Evaluation - Female"
+    male = env.lead(lead_type="men's pelvic health")
+    assert env.find(male, call_id="call-2").startswith(
+        "OPENINGS for Pelvic Health Evaluation - Male")
+
+
+def test_one_pelvic_service_takes_any_pelvic_case(env):
+    add_service(env, "Physical Therapy - Pelvic", 45, 5982)
+    open_days(env, c5982={DAY1: ["10:00:00"]})
+    env.sync()
+    offer = env.find(env.lead(lead_type="female pelvic floor PT"))
+    assert offer.startswith("OPENINGS for Physical Therapy - Pelvic") and "Thao" not in offer
+
+
+def test_a_pelvic_case_with_no_pelvic_service_is_not_booked_as_general_pt(env):
+    with pytest.raises(ValueError, match="UNKNOWN_SERVICE: we don't book Pelvic floor"):
+        env.find(env.lead(lead_type="Pelvic floor"))
+
+
+def test_other_cases_keep_their_service(env):
+    pelvic_pair(env)
+    open_days(env, c5981={DAY1: ["09:00:00"]})
+    env.sync()
+    # An unknown non-pelvic Sheet case and an empty one still get the default, as before.
+    for case in ("knee", ""):
+        assert slot_booking.call_case_variables(env.db, env.lead(lead_type=case))["case_type"] == \
+            "Physical Therapy"
+    assert slot_booking.call_case_variables(
+        env.db, env.lead(lead_type="Pelvic Health Evaluation - Male"))["case_type"] == \
+        "Pelvic Health Evaluation - Male"
+    # Said on the call: a pelvic word picks the pelvic services, never the lead's general case.
+    with pytest.raises(ValueError, match="WHICH_SERVICE"):
+        env.find(env.lead(), case_type_name="pelvic floor")
+
+
+def test_a_booking_with_no_case_uses_the_pelvic_service_offered_on_this_call(env):
+    # Breaker 2026-12-11: the prompt books with "never case_type"; for a "Pelvic floor" lead (no
+    # service on file) that asked female or male again after the Female search had found times.
+    pelvic_pair(env)
+    open_days(env, c5981={DAY1: ["09:00:00"]}, c5982={DAY1: ["10:00:00"]})
+    env.sync()
+    lead = env.lead(lead_type="Pelvic floor")
+    offer = env.find(lead, case_type_name="Pelvic Health Evaluation - Female")
+    assert offer.startswith("OPENINGS for Pelvic Health Evaluation - Female") and "Alan Rome" in offer
+    # "Anything later?" with no case_type keeps the service of this call too.
+    assert env.find(lead).startswith(
+        "OPENINGS for Pelvic Health Evaluation - Female")
+    booked = env.book(lead, date=DAY1, time="10 AM")
+    assert booked.startswith("BOOKED") and "Alan Rome" in booked
+    # The 45-minute Female evaluation's slot (pelvic_pair), not the 60-minute general one.
+    assert env.one("select s.duration_minutes from appointments a join availability_slots s "
+                   "on s.id=a.slot_id where a.lead_id=%s", lead)["duration_minutes"] == 45
+    # Another call has offered nothing: it still asks.
+    with pytest.raises(ValueError, match="WHICH_SERVICE"):
+        env.find(env.lead(lead_type="Pelvic floor"), call_id="call-9")
+
+
+@pytest.mark.parametrize("said", ["male", "Male", "men", "a male"])
+def test_a_bare_gender_word_after_which_service_picks_that_evaluation(env, said):
+    # Breaker 2026-12-11: "male" fits both names (WHICH_SERVICE again), "men" none (UNKNOWN_SERVICE).
+    pelvic_pair(env)
+    open_days(env, c5981={DAY1: ["09:00:00"]}, c5982={DAY1: ["10:00:00"]})
+    env.sync()
+    lead = env.lead(lead_type="Pelvic floor")
+    assert env.find(lead, case_type_name=said).startswith(
+        "OPENINGS for Pelvic Health Evaluation - Male")

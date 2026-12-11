@@ -47,7 +47,16 @@ from .availability_sync import (
     sync_target,
     sync_targets,
 )
-from .clinic_directory import Directory, load_directory, not_offered_sentence
+from .clinic_directory import (
+    FEMALE_SQL_PATTERN,
+    MALE_SQL_PATTERN,
+    PELVIC_SQL_PATTERN,
+    Directory,
+    is_pelvic,
+    load_directory,
+    not_offered_sentence,
+    pelvic_fits,
+)
 from .lead_review import demo_code_for_reason
 from .lead_status import mark_booked
 from .review import flag_lead_for_review
@@ -97,6 +106,14 @@ class BookingToolError(Exception):
     """A failure the caller cannot fix; sent to Vapi as the tool's error."""
 
 
+class WhichService(ValueError):
+    """WHICH_SERVICE: the case fits several services (`fits`); the agent asks which one."""
+
+    def __init__(self, message: str, fits: list[str]):
+        super().__init__(message)
+        self.fits = fits
+
+
 @dataclass
 class BookingContext:
     lead: dict[str, Any]
@@ -133,13 +150,27 @@ with lead as (
   where bl.practice_id=lead.practice_id and bl.is_active
     and lower(bl.name)=lower(coalesce(nullif(%(location)s,''),lead.location,''))
 ), wanted as (
-  select lower(trim(coalesce(nullif(%(case_type)s,''),lead.lead_type,''))) as name,
-         %(case_type)s<>'' as spoken from lead
+  select w.name,w.spoken,w.name ~ '__PELVIC__' as pelvic,
+         case when w.name ~ '__FEMALE__' and w.name !~ '__MALE__' then 'female'
+              when w.name ~ '__MALE__' and w.name !~ '__FEMALE__' then 'male' end as gender
+  from (select lower(trim(coalesce(nullif(%(case_type)s,''),lead.lead_type,''))) as name,
+               %(case_type)s<>'' as spoken from lead) w
+), pelvic_fit as (
+  -- A pelvic case ("Pelvic floor", "pelvic PT") that names no service exactly: the services named
+  -- pelvic, less the other gender's when the case names one (clinic_directory.pelvic_fits).
+  select s.id from (
+    select ct.id,case when lower(ct.name) ~ '__FEMALE__' and lower(ct.name) !~ '__MALE__' then 'female'
+                      when lower(ct.name) ~ '__MALE__' and lower(ct.name) !~ '__FEMALE__' then 'male'
+                 end as gender
+    from case_types ct, lead
+    where ct.practice_id=lead.practice_id and ct.is_active and lower(ct.name) ~ '__PELVIC__'
+  ) s, wanted
+  where wanted.pelvic and (wanted.gender is null or s.gender is null or s.gender=wanted.gender)
 ), kind as (
   -- The service said on the call wins, else the lead's case from the Sheet. Each matches the name
-  -- or one of its aliases ("Ortho", "pelvic floor"), else a unique partial match ("pelvic"); only
-  -- the Sheet's case may fall back to the practice default (seen on demo 2026-10-14: "Pelvic"
-  -- in the Sheet used to get the default case).
+  -- or one of its aliases ("Ortho", "pelvic floor"), else a unique partial match ("pelvic"), else
+  -- the one pelvic service a pelvic case fits; only the Sheet's case may fall back to the practice
+  -- default (seen on demo 2026-10-14: "Pelvic" in the Sheet used to get the default case).
   select id,name,stride_appointment_type_id,duration_minutes from (
     select ct.id,ct.name,ct.stride_appointment_type_id,ct.duration_minutes,
       case when lower(ct.name)=wanted.name
@@ -148,12 +179,15 @@ with lead as (
                 and (select count(*) from case_types other
                       where other.practice_id=ct.practice_id and other.is_active
                         and strpos(lower(other.name),wanted.name)>0)=1 then 1
+           when ct.id in (select id from pelvic_fit) and (select count(*) from pelvic_fit)=1 then 2
            -- Not for a case that fits several services ("pelvic": the male and the female
-           -- evaluation, 2026-11-27): that gets WHICH_SERVICE, never the default.
-           when ct.is_default and not wanted.spoken
+           -- evaluation, 2026-11-27): that gets WHICH_SERVICE, never the default. Never for a
+           -- pelvic case (2026-12-11, "Pelvic floor" got an orthopedic therapist): it is a pelvic
+           -- service, WHICH_SERVICE or UNKNOWN_SERVICE.
+           when ct.is_default and not wanted.spoken and not wanted.pelvic
                 and (select count(*) from case_types other
                       where other.practice_id=ct.practice_id and other.is_active
-                        and wanted.name<>'' and strpos(lower(other.name),wanted.name)>0)<2 then 2
+                        and wanted.name<>'' and strpos(lower(other.name),wanted.name)>0)<2 then 3
       end as rank
     from case_types ct, lead, wanted
     where ct.practice_id=lead.practice_id and ct.is_active
@@ -191,7 +225,8 @@ select row_to_json(lead) as lead,
        coalesce((select stride_booking_enabled from practice_settings ps
                   where ps.practice_id=lead.practice_id), false) as booking_enabled
 from lead
-"""
+""".replace("__PELVIC__", PELVIC_SQL_PATTERN).replace("__FEMALE__", FEMALE_SQL_PATTERN).replace(
+    "__MALE__", MALE_SQL_PATTERN)
 
 
 # The SMS agent's test chat (sandbox) talks to a made-up lead that is not in the database: the same
@@ -208,17 +243,56 @@ with lead as (
 
 def load_context(
     conn, lead_id: str, *, location_name: str | None = None, case_type_name: str | None = None,
-    settings: Settings | None = None,
+    settings: Settings | None = None, call_key: str | None = None,
 ) -> BookingContext:
+    """`call_key` (find_slots, book_slot): a lead whose case fits several services ("Pelvic floor")
+    and a tool call that names none uses the service of the times offered on this call."""
     settings = settings or get_settings()
     wanted_case = (case_type_name or "").strip()
-    row = conn.execute(
-        CONTEXT_SQL,
-        {"lead_id": lead_id, "location": (location_name or "").strip(), "case_type": wanted_case},
+
+    def context_row(case: str):
+        row = conn.execute(
+            CONTEXT_SQL,
+            {"lead_id": lead_id, "location": (location_name or "").strip(), "case_type": case},
+        ).fetchone()
+        if not row:
+            raise BookingToolError("I could not find this patient's record.")
+        return row
+
+    row = context_row(wanted_case)
+    try:
+        return _context_from_row(row, location_name, wanted_case, settings)
+    except ValueError as error:
+        picked = _picked_service(conn, row, wanted_case, call_key, error)
+        if not picked:
+            raise
+    return _context_from_row(context_row(picked), location_name, picked, settings)
+
+
+def _picked_service(conn, row, wanted_case: str, call_key: str | None,
+                    error: ValueError) -> str | None:
+    """The service a WHICH_SERVICE / UNKNOWN_SERVICE reply already has an answer for, else None.
+
+    Breaker 2026-12-11, for a "Pelvic floor" lead (no service on file):
+    - a tool call with no case_type after a search for one pelvic evaluation on this call (the
+      prompt books with "never case_type") would ask female or male again: the service offered on
+      this call is the answer;
+    - a bare gender word as case_type ("male", "men") was not a service ("male" is in both pelvic
+      names): with a pelvic lead it picks that gender's pelvic evaluation."""
+    names = [name for name in (row["case_type_names"] or "").split(", ") if name]
+    gender = wanted_gender(wanted_case) if wanted_case else None
+    if gender and is_pelvic((row["lead"] or {}).get("lead_type")):
+        fits = pelvic_fits(f"pelvic {gender}", names)
+        return fits[0] if len(fits) == 1 else None
+    if wanted_case or not call_key or not isinstance(error, WhichService):
+        return None
+    offered = conn.execute(
+        "select ct.name from slot_offers o join case_types ct on ct.id=o.case_type_id "
+        "where o.call_id=%s and o.lead_id=%s and o.offered_at>now()-%s and ct.name=any(%s) "
+        "order by o.offered_at desc limit 1",
+        (call_key, row["lead"]["id"], offer_memory(call_key), error.fits),
     ).fetchone()
-    if not row:
-        raise BookingToolError("I could not find this patient's record.")
-    return _context_from_row(row, location_name, wanted_case, settings)
+    return offered["name"] if offered else None
 
 
 def sandbox_context(
@@ -262,15 +336,18 @@ def _context_from_row(row, location_name: str | None, wanted_case: str,
     if not case_type and asked_case:
         # "pelvic" fits both pelvic evaluations (male, female; owner 2026-11-27): ask, never guess,
         # also for a Sheet case typed before the split.
-        fits = [name for name in (row["case_type_names"] or "").split(", ")
-                if name and asked_case.lower() in name.lower()]
+        names = [name for name in (row["case_type_names"] or "").split(", ") if name]
+        fits = [name for name in names if asked_case.lower() in name.lower()]
+        if not fits:
+            # "Pelvic floor", "pelvic PT" (2026-12-11): both pelvic evaluations, never the default.
+            fits = pelvic_fits(asked_case, names)
         if len(fits) > 1:
-            raise ValueError(
+            raise WhichService(
                 f"WHICH_SERVICE: {asked_case} could be {' or '.join(fits)}. Ask the caller which "
-                "one they need."
+                "one they need.", fits,
             )
         raise ValueError(
-            f"UNKNOWN_SERVICE: we don't book {wanted_case}. Our services are "
+            f"UNKNOWN_SERVICE: we don't book {asked_case}. Our services are "
             f"{row['case_type_names'] or 'none'}. Ask which one they need."
         )
     if not case_type:
@@ -937,7 +1014,8 @@ def find_slots(
     # Normal case (fresh cache): load, search and remember offers in one transaction.
     with transaction() as conn:
         context = load_context(conn, lead_id, location_name=location_name,
-                               case_type_name=case_type_name, settings=settings)
+                               case_type_name=case_type_name, settings=settings,
+                               call_key=call_key)
         search = _search(context, settings, when=when, specific_date=specific_date, month=month,
                          clinician_name=clinician_name, conn=conn)
         if isinstance(search, str):
@@ -1689,7 +1767,8 @@ def book_slot(
     running = False
     with transaction() as conn:
         context = load_context(conn, lead_id, location_name=arguments.get("location"),
-                               case_type_name=arguments.get("case_type"), settings=settings)
+                               case_type_name=arguments.get("case_type"), settings=settings,
+                               call_key=call_key)
         patient = validate_patient(arguments, birth_date_today(context))
         if not context.booking_enabled:
             raise BookingToolError("Booking is switched off for this practice.")

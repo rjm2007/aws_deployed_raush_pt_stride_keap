@@ -63,6 +63,43 @@ CLOCK_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 
 log = logging.getLogger(__name__)
 
+# A pelvic case is never general Physical Therapy (production simulation 4h, 2026-12-11: a Sheet case
+# "Pelvic floor" matched no name or alias, fell back to the default service and Elliot offered an
+# orthopedic therapist). Any case with a word starting "pelvic" ("pelvic floor", "pelvic PT") can only be
+# a service whose name has one; a gender word in it picks the female or male evaluation. Not "pelvis"
+# (reviewer 2026-12-11): "hip / pelvis fracture" is orthopedic, general PT as before.
+# slot_booking.CONTEXT_SQL applies the same rule in SQL (PELVIC_SQL_PATTERN, GENDER_SQL_*): keep them
+# together.
+PELVIC_PATTERN = re.compile(r"\bpelvic", re.IGNORECASE)
+FEMALE_PATTERN = re.compile(r"\b(female|woman|women|womens|lady|ladies)\b", re.IGNORECASE)
+MALE_PATTERN = re.compile(r"\b(male|man|men|mens)\b", re.IGNORECASE)
+PELVIC_SQL_PATTERN = r"\mpelvic"
+FEMALE_SQL_PATTERN = r"\m(female|woman|women|womens|lady|ladies)\M"
+MALE_SQL_PATTERN = r"\m(male|man|men|mens)\M"
+
+
+def is_pelvic(text: str | None) -> bool:
+    return bool(PELVIC_PATTERN.search(str(text or "")))
+
+
+def gender_of(text: str | None) -> str | None:
+    """'female' / 'male' when the words name one gender ("female pelvic floor", "Pelvic Health
+    Evaluation - Male"); None for neither or both."""
+    female = bool(FEMALE_PATTERN.search(str(text or "")))
+    male = bool(MALE_PATTERN.search(str(text or "")))
+    return "female" if female and not male else "male" if male and not female else None
+
+
+def pelvic_fits(text: str | None, names: list[str]) -> list[str]:
+    """The pelvic service names a pelvic case can mean ([] for a case that is not pelvic): every
+    service named pelvic, less the other gender's when the case names one. One fit = that service;
+    several = ask which (WHICH_SERVICE); none = not a service we book, never the default."""
+    if not is_pelvic(text):
+        return []
+    wanted = gender_of(text)
+    return [name for name in names if is_pelvic(name)
+            and (wanted is None or gender_of(name) in (None, wanted))]
+
 
 @dataclass(frozen=True)
 class Service:
@@ -249,17 +286,25 @@ class Directory:
             if partial:
                 # "pelvic" fits the male and the female evaluation (2026-11-27): never the default.
                 return None
+            if is_pelvic(wanted):
+                # "Pelvic floor", "pelvic PT", "female pelvic" (2026-12-11): a pelvic service only.
+                fits = pelvic_fits(wanted, [s.name for s in self.services])
+                return next(s for s in self.services if s.name == fits[0]) if len(fits) == 1 else None
         if spoken:
             return None
         return next((s for s in self.services if s.is_default), None)
 
     def ambiguous(self, text: str | None) -> list[Service]:
-        """The services a case could mean when it names none exactly but fits several ("pelvic")."""
+        """The services a case could mean when it names none exactly but fits several ("pelvic",
+        "pelvic floor")."""
         wanted = str(text or "").strip().lower()
         if not wanted or self.service(text, spoken=True):
             return []
-        partial = sorted((s for s in self.services if wanted in s.name.lower()),
-                         key=lambda s: s.name.lower())
+        partial = [s for s in self.services if wanted in s.name.lower()]
+        if not partial and is_pelvic(wanted):
+            fits = pelvic_fits(wanted, [s.name for s in self.services])
+            partial = [s for s in self.services if s.name in fits]
+        partial.sort(key=lambda s: s.name.lower())
         return partial if len(partial) > 1 else []
 
     def service_by_id(self, service_id: int) -> Service | None:
@@ -320,8 +365,16 @@ class Directory:
         clinic = self.clinic(location)
         if not clinic:
             return ""
-        return ", ".join(f"{t.name} ({t.gender})" if t.gender else t.name
-                         for t in clinic.therapists_for(self.service(case)))
+        service = self.service(case)
+        therapists = clinic.therapists_for(service)
+        if several := {s.name for s in self.ambiguous(case)}:
+            # "Pelvic floor" (2026-12-11): the pelvic therapists only, never the whole clinic.
+            therapists = tuple(t for t in clinic.therapists if several & set(t.services))
+        elif service is None and is_pelvic(case):
+            # A pelvic case that fits no pelvic service here (breaker 2026-12-11): nobody, never
+            # the general PT therapists.
+            therapists = ()
+        return ", ".join(f"{t.name} ({t.gender})" if t.gender else t.name for t in therapists)
 
     def call_variables(self, location: str | None, case: str | None) -> dict[str, str]:
         """The Vapi call variables (contract with the voice agent's prompt)."""
@@ -429,6 +482,10 @@ def not_offered_refusal(conn, practice_id: int, location: Any, case: Any, *,
         # A Sheet case like "pelvic" from before the male / female split: staff pick the service.
         return (f"Case {case} could be {' or '.join(s.name for s in several)}. Pick one from the "
                 "Case drop-down.")
+    if is_pelvic(case) and directory.service(case) is None:
+        # A pelvic case no pelvic service fits (breaker 2026-12-11): the booking engine says
+        # UNKNOWN_SERVICE, so outreach would call about a visit it cannot book.
+        return f"Case {case} is not a pelvic service we book. Pick one from the Case drop-down."
     return directory.not_offered(location, case)
 
 
