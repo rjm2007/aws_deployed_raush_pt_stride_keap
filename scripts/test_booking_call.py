@@ -141,6 +141,7 @@ def main() -> None:
 
     from rpt_agent.config import get_settings
     from rpt_agent.db import transaction
+    from rpt_agent.services.clinic_directory import load_directory
     from rpt_agent.services.front_desk import front_desk_open_word
     from rpt_agent.services.slot_booking import call_case_variables
 
@@ -149,6 +150,14 @@ def main() -> None:
     lead_id, event_id, phone_number_id = create_test_lead(transaction, args)
     with transaction() as conn:
         case_variables = call_case_variables(conn, lead_id)
+        # Same clinic variables the cadence worker sends (worker.claim_jobs): the clinic directory
+        # and the front desk word come from the database clinic row since 2026-11-26; passing the
+        # clinic name crashed with "'str' object has no attribute 'front_desk_hours'" (2026-12-10).
+        practice_id = conn.execute("select practice_id from leads where id=%s",
+                                   (lead_id,)).fetchone()["practice_id"]
+        directory = load_directory(conn, practice_id)
+        clinic_variables = directory.call_variables(args.clinic, args.case)
+        front_desk = front_desk_open_word(directory.clinic_or_default(args.clinic))
     print(f"Test lead {lead_id} created.")
     try:
         call = vapi(settings, "POST", "/call", json={
@@ -159,11 +168,12 @@ def main() -> None:
                 "lead_id": lead_id, "outreach_event_id": str(event_id),
                 "Patient_name": args.name, "patient_name": args.name, "call_attempt": "1",
                 "clinic_location": args.clinic, "case_name": args.case, **case_variables,
+                **clinic_variables,
                 # Same birthday variables the cadence worker sends; without them the agent read
                 # "date of birth spoken" aloud and booked with "{{date_of_birth}}" (2026-10-27).
                 "date_of_birth": args.dob,
                 "date_of_birth_spoken": f"{dob:%B} {dob.day}, {dob.year}",
-                "front_desk_open": front_desk_open_word(args.clinic),
+                "front_desk_open": front_desk,
             }},
         })
         with transaction() as conn:
