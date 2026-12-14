@@ -881,3 +881,51 @@ def test_a_restart_refused_for_a_due_call_says_when_to_pick_it_again(retry_at, c
         f"Error: a call or text is due in the next few minutes. Pick Restart cadence again after {clock}.")
     outcome = sheet_direct.label_result(ActionExecution(409, {**body, "detail": "x", "lead_id": "L1"}))
     assert outcome.status == sheet_direct._refusal_text(body)
+
+
+# --- An email the patient gave on the call fills an EMPTY Email cell (client, 2026-12-14) -------
+
+def _email_row(**cells):
+    return _grid_with(**{"name": "QA Mailtest", "phone": "5555550101", "lead_id": LEAD,
+                         "action": "", "email": "", **cells})
+
+
+def test_the_lead_email_fills_an_empty_email_cell_and_stores_its_fingerprint():
+    from rpt_agent.services.google_sheet import flush
+
+    sheet, number, grid = _email_row()
+    before = profile_hash(grid.rows[0])
+    poll = sheet_direct.PollResult()
+    apply_snapshot(grid, {"lead_id": LEAD, "sheet": {"fill_email": "superstar@gmail.com"}}, poll)
+    result = flush(sheet, grid)
+    assert result.skipped_rows == set()
+    assert sheet.cell(number, "email") == "superstar@gmail.com"
+    # Stored with the write, so the profile sync does not take our own write for a staff edit.
+    fresh = parse_grid(sheet.read_values(), 2).rows[0]
+    assert poll.renamed[LEAD] == (before, profile_hash(fresh), number, "QA Mailtest")
+    assert poll.restored[LEAD] == {"email"}
+
+
+@pytest.mark.parametrize("typed", ["staff@clinic.com", "not-an-email"])
+def test_the_lead_email_never_overwrites_what_staff_typed(typed):
+    _, _, grid = _email_row(email=typed)
+    poll = sheet_direct.PollResult()
+    apply_snapshot(grid, {"lead_id": LEAD, "sheet": {"fill_email": "superstar@gmail.com"}}, poll)
+    assert grid.rows[0].get("email") == typed and LEAD not in poll.renamed
+
+
+def test_the_lead_email_skips_the_cell_when_staff_type_one_before_the_write():
+    from rpt_agent.services.google_sheet import flush
+
+    sheet, number, grid = _email_row()
+    apply_snapshot(grid, {"lead_id": LEAD, "sheet": {"fill_email": "superstar@gmail.com"}},
+                   sheet_direct.PollResult())
+    sheet.before_write = lambda: sheet.set(number, "email", "typed@clinic.com")
+    result = flush(sheet, grid)
+    assert sheet.cell(number, "email") == "typed@clinic.com" and result.skipped_rows == {number}
+
+
+def test_no_lead_email_leaves_the_email_cell_alone():
+    _, _, grid = _email_row()
+    apply_snapshot(grid, {"lead_id": LEAD, "sheet": {"call_outcome": "No answer"}})
+    assert grid.rows[0].get("email") == "" and not grid.expect

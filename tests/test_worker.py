@@ -380,6 +380,33 @@ def test_call_sends_whether_the_front_desk_is_open():
     assert sent["assistantOverrides"]["variableValues"]["front_desk_open"] == "yes"
 
 
+@pytest.mark.parametrize("on_file", ["yes", "no"])
+def test_call_sends_whether_an_email_is_on_file(on_file):
+    """Client, 2026-12-14: with "no" Elliot asks for the email before booking."""
+    job = Job(9, "lead-9", "call", "+15555550123", "Test Patient", None, None, 0,
+              "assistant", "phone", email_on_file=on_file)
+    sent = {}
+
+    class Provider:
+        def create_vapi_call(self, trace, payload):
+            sent.update(payload)
+            return "vapi-call-9"
+
+    dispatch_job(WorkflowTrace("worker", "test"), job, Provider())
+    assert sent["assistantOverrides"]["variableValues"]["email_on_file"] == on_file
+
+
+def test_claim_reads_the_lead_email_for_email_on_file():
+    import inspect
+
+    from rpt_agent import worker
+
+    source = inspect.getsource(worker.claim_jobs)
+    assert "l.email" in source and 'email_on_file="yes" if (context["email"] or "").strip()' in source
+    # A job built anywhere else keeps today's behaviour: never ask.
+    assert Job(1, "l", "call", "+1", "n", None, None, 0, "a", "p").email_on_file == "yes"
+
+
 def test_claim_reads_the_clinic_holidays_for_the_front_desk():
     import inspect
 

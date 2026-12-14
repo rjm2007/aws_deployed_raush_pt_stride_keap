@@ -1024,7 +1024,8 @@ def apply_snapshot(grid: SheetGrid, snapshot: dict[str, Any],
     sheet = snapshot.get("sheet") or {}
     before = profile_hash(row)
     written = [*(["name"] if sheet.get("name") and _restore_name(grid, row, sheet) else []),
-               *_restore_values(grid, row, sheet.get("kept") or {})]
+               *_restore_values(grid, row, sheet.get("kept") or {}),
+               *(["email"] if _fill_email(grid, row, sheet.get("fill_email")) else [])]
     if written and result is not None:
         result.renamed[lead_id] = (before, profile_hash(row), row.number, _sheet_name(row))
         result.restored[lead_id] = set(written)
@@ -1044,6 +1045,18 @@ def apply_snapshot(grid: SheetGrid, snapshot: dict[str, Any],
     if sheet.get("review_status") and not pending:
         grid.set(row, "outcome_status", sheet["review_status"])
     grid.set(row, "lead_status", _lead_status(row, sheet))
+    return True
+
+
+def _fill_email(grid: SheetGrid, row: SheetRow, email: str | None) -> bool:
+    """The lead's email into an EMPTY Email cell (client, 2026-12-14: an email the patient gave on
+    the call must show in the Sheet). Never over anything staff typed, a wrong-looking email
+    included; the cell is re-checked just before the write (`expect`). Like a kept name, the new
+    fingerprint is stored with the write, so the profile sync does not take it for a staff edit.
+    """
+    if not email or "email" not in grid.columns or row.get("email").strip():
+        return False
+    grid.set(row, "email", email, expect=row.get("email"))
     return True
 
 

@@ -344,7 +344,7 @@ def build_sheet_snapshot(
     """Build the current Sheet view from committed database truth."""
     lead = conn.execute(
         "select l.id,l.status,l.cadence_state,l.needs_review,l.review_reason,l.callback_requested_at,"
-        "l.sms_disabled,l.status_reason,l.last_call_outcome,"
+        "l.sms_disabled,l.status_reason,l.last_call_outcome,l.email,"
         # Which card a booked lead still has open (Outcome Status words); a case change first.
         "(select r.code from lead_reviews r where r.lead_id=l.id and r.resolved_at is null "
         "order by r.code='case_change_asked' desc,r.flagged_at,r.id limit 1) as open_review_code,"
@@ -467,6 +467,10 @@ def build_sheet_snapshot(
     if "value_kept" in pending and (values := _kept_values(conn, lead)):
         # Direct mode only (sheet_direct._restore_values), like the Name; n8n ignores the key.
         sheet["kept"] = values
+    if (email := str(lead.get("email") or "").strip()):
+        # Direct mode only (sheet_direct.apply_snapshot): fills the row's Email cell when it is
+        # empty, e.g. with the email the patient gave Elliot on the call (client, 2026-12-14).
+        sheet["fill_email"] = email
     # Lead Status always mirrors the dashboard column (client decision 2026-10-15), so a pause, a
     # resolved review or a board move shows in the Sheet too, and "Needs Review" never sticks.
     sheet["lead_status"] = sheet_lead_status(lead)

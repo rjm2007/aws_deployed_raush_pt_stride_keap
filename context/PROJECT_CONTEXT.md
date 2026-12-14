@@ -3335,3 +3335,24 @@ fell back to the default service (Physical Therapy Evaluation) and Elliot offere
   search (`pelvic_only`, any reply that lists times, and a booking reply that is not WHICH_SERVICE) instead of
   the old demo name, new 4j; the "Sarah" check only applies where no real
   therapist is called Sarah.
+
+### 2026-12-14 — The email the patient gives on the call reaches the lead and the Sheet (built, not deployed)
+
+Client: some Sheet rows have no email, so Elliot asks for it before booking (prompt on the test copy of the
+demo agent, Vapi `2fb3e2b1`; the live demo agent `dc3d9c49` is unchanged). Owner: keep it simple; the email
+must reach our database and show in the Google Sheet; Keap needs no change now.
+- `worker.claim_jobs` sends `email_on_file` = "yes" / "no" (the lead's email). Missing = "yes" in the prompt,
+  so an agent without the new step behaves as before.
+- `slot_booking.save_given_email` (first thing in `book_slot`, own transaction): a valid email in the booking
+  call is saved on the lead only when it has none, and a `lead_email_given` Sheet update is queued. Saved even
+  when the booking is refused or fails (booking off in production). A Sheet email is never replaced; Stride
+  still gets the email given for this visit. A bad email is not saved (BAD_EMAIL as before).
+- `sheet_sync.build_sheet_snapshot` adds `fill_email` (the lead's email); `sheet_direct.apply_snapshot` /
+  `_fill_email` writes it only into an EMPTY Email cell (re-checked just before the write) and stores the new
+  fingerprint like a kept name, so the profile sync does not take it for a staff edit. Staff text in the cell,
+  a wrong-looking email included, is never overwritten. n8n mode ignores the key. A later staff edit of the row
+  keeps the lead's email (`sync_sheet_lead` uses `coalesce`).
+- Tests: `test_sheet_direct.py` (fill, never over staff text, staff typing before the write, no email),
+  `test_slot_booking_integration.py` (saved, never replaced, kept when booking is refused, bad email not
+  saved, snapshot carries it), `test_worker.py` (`email_on_file`). Voice cases E1-E7 (`scripts/voice_tests`,
+  `--prompt-file` to test a prompt file against a saved assistant's tools).

@@ -54,7 +54,7 @@ from cases import (
 
 TOOLS_CONFIG = json.loads((ROOT / "config" / "vapi_booking_tools.json").read_text())
 ASSISTANT_ID = TOOLS_CONFIG["assistant_id"]
-PROMPT = (ROOT / "config" / "vapi_booking_assistant_prompt.md").read_text()
+PROMPT = (ROOT / "config" / "vapi_booking_assistant_prompt.md").read_text()  # --prompt-file replaces it
 REASONING_EFFORT = os.environ.get("BENCH_REASONING_EFFORT", "")  # e.g. low; empty = model default
 DEFAULT_MODELS = ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"]
 PATIENT_MODEL = "gpt-5.6-terra"
@@ -171,6 +171,7 @@ def run_case(vapi: Vapi, base: dict, model: str, case, variables_for, cleanup) -
     on_file = (datetime.strptime(dob, "%Y-%m-%d") + timedelta(days=10)).strftime("%Y-%m-%d") \
         if case.wrong_dob_on_file else dob
     lead_id, variables = variables_for(f"{PATIENT_FIRST} {last_name}", on_file, case.sheet_case)
+    variables["email_on_file"] = "yes" if case.email_on_file else "no"
     agent, patient = agent_assistant(base, model), patient_assistant(case, last_name, dob_words)
     opener = f"Hi, am I speaking with {PATIENT_FIRST} {last_name}?"
     transcript, agent_lines, tools, latencies = [("AGENT", opener)], [opener], [], []
@@ -342,7 +343,11 @@ def main() -> None:
     parser.add_argument("--tools-host", help="stop unless every function tool points at this host")
     parser.add_argument("--repeat", type=int, default=1, help="runs per case and model")
     parser.add_argument("--list", action="store_true", help="list the cases and exit")
+    parser.add_argument("--prompt-file", help="agent prompt to test (default: config/vapi_booking_assistant_prompt.md)")
     args = parser.parse_args()
+    if args.prompt_file:
+        global PROMPT
+        PROMPT = Path(args.prompt_file).read_text()
     if args.list:
         for case in CASES:
             print(f"{case.id:3} {case.name}\n    expect: {case.expect}")

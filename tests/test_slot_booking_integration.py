@@ -1553,3 +1553,51 @@ def test_retry_still_running_after_the_wait_hears_in_progress(env, monkeypatch):
     assert first.startswith("BOOKED")
     assert env.one("select in_progress_reply_at from appointments where lead_id=%s",
                    lead)["in_progress_reply_at"] is not None
+
+
+# --- The email the patient gives on the call (client, 2026-12-14) ------------------------------
+
+def _sheet_email_jobs(env, lead):
+    return env.one("select count(*) n from integration_outbox where destination='n8n' "
+                   "and aggregate_id=%s and event_type='sheet.lead_email_given'", lead)["n"]
+
+
+def test_an_email_given_on_the_call_is_saved_on_a_lead_without_one_and_reaches_the_sheet(env):
+    from rpt_agent.services.sheet_sync import build_sheet_snapshot
+
+    lead = booked_setup(env)
+    env.db.execute("update leads set source_system='google_sheets' where id=%s", (lead,))
+    assert env.book(lead, date=DAY1, time="9 AM", email=" Superstar@Gmail.com ").startswith("BOOKED")
+    assert env.one("select email from leads where id=%s", lead)["email"] == "superstar@gmail.com"
+    assert _sheet_email_jobs(env, lead) == 1
+    with env.db.transaction():
+        snapshot = build_sheet_snapshot(env.db, lead)
+    assert snapshot["sheet"]["fill_email"] == "superstar@gmail.com"
+
+
+def test_an_email_already_on_file_is_never_replaced(env):
+    lead = booked_setup(env)
+    env.db.execute("update leads set email='sheet@example.com',source_system='google_sheets' "
+                   "where id=%s", (lead,))
+    assert env.book(lead, date=DAY1, time="9 AM", email="other@example.com").startswith("BOOKED")
+    assert env.one("select email from leads where id=%s", lead)["email"] == "sheet@example.com"
+    assert _sheet_email_jobs(env, lead) == 0
+    # Stride still gets the one the patient gave for this visit.
+    patient = next(p for name, p in env.stride.calls if name == "patients")
+    assert patient["contact_info"]["personal_email"] == "other@example.com"
+
+
+def test_the_email_is_kept_even_when_the_booking_is_refused(env):
+    lead = booked_setup(env)
+    env.db.execute("update practice_settings set stride_booking_enabled=false where practice_id=%s",
+                   (env.practice_id,))
+    with pytest.raises(slot_booking.BookingToolError):
+        env.book(lead, date=DAY1, time="9:00 AM", email="kept@example.com")
+    assert env.one("select email from leads where id=%s", lead)["email"] == "kept@example.com"
+
+
+def test_a_bad_email_is_not_saved(env):
+    lead = booked_setup(env)
+    with pytest.raises(ValueError, match="BAD_EMAIL"):
+        env.book(lead, date=DAY1, time="9:00 AM", email="super star at gmail")
+    assert env.one("select email from leads where id=%s", lead)["email"] is None

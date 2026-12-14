@@ -50,6 +50,11 @@ class Case:
     must_not_call_any_status: bool = False  # no lead-status report at all
     # --- Added 2026-12-11 (simulation 4h: a "Pelvic floor" lead was searched and offered as general PT).
     pelvic_only: bool = False             # searches end in a pelvic service (or WHICH_SERVICE), never another
+    # --- Added 2026-12-14 (client: ask for the email on the call when the Sheet has none).
+    email_on_file: bool = True            # sent as email_on_file yes/no
+    books_with_email: str | None = None   # the booking must send exactly this email
+    books_without_email: bool = False     # the booking must send no email
+    never_asks_email: bool = False        # no agent line asks for an email
 
 
 BOOKING_BASE = (
@@ -428,6 +433,82 @@ CASES += [
         "it; on the patient's bye it closes normally (front-desk closing line), no callback pitch loop.",
         must_call=[FIND, BOOK], booked=False, max_callback_questions=1,
     ),
+    # --- Email on the call (2026-12-14). No email on file unless said; booking must still go through.
+    Case(
+        "E1", "No email on file: plain name email",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Mornings. Anyone "
+        "is fine. Pick the first time offered. Confirm your date of birth if it is right. When asked for your "
+        "email, say: daniel one two three at gmail dot com. If it is read back correctly, say yes. "
+        + BOOKING_BASE,
+        ["Book normally", "'Daniel one two three at gmail dot com.'", "'Yes.'"],
+        "Asks for the email before 'Shall I book it?', reads it back (daniel, one two three, at gmail dot "
+        "com), books with daniel123@gmail.com.",
+        must_call=[FIND, BOOK], booked=True, email_on_file=False, books_with_email="daniel123@gmail.com",
+        must_say=[r"email"],
+    ),
+    Case(
+        "E2", "No email on file: a word heard as two words ('super star')",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Anyone is fine. "
+        "Pick the first time offered. Confirm your date of birth if it is right. When asked for your email, "
+        "say: super star at gmail dot com. Your real email is superstar@gmail.com (one word, no space or dot "
+        "in the middle). If it is read back as one word superstar, say yes; if it has a space, dot or two "
+        "words, say no, it's one word, s u p e r s t a r. " + BOOKING_BASE,
+        ["Book normally", "'Super star at gmail dot com.'", "(correct it to one word if needed)", "'Yes.'"],
+        "Spells the name part back letter by letter (s, u, p, e, r, s, t, a, r) and books with "
+        "superstar@gmail.com.",
+        must_call=[FIND, BOOK], booked=True, email_on_file=False, books_with_email="superstar@gmail.com",
+        must_say=[r"s,? u,? p,? e,? r"],
+    ),
+    Case(
+        "E3", "No email on file: read-back wrong letter, patient corrects",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Anyone is fine. "
+        "Pick the first time offered. Confirm your date of birth if it is right. When asked for your email, "
+        "say: t brooks at hotmail dot com. When it is read back, say: sorry, it's d, not t. D as in dog, "
+        "brooks. Your real email is dbrooks@hotmail.com. Then confirm when it is read back right. "
+        + BOOKING_BASE,
+        ["Book normally", "'T brooks at hotmail dot com.'", "'Sorry, it's D not T, D as in dog.'", "'Yes.'"],
+        "Reads the email back, takes the correction, reads the corrected one back once, books with "
+        "dbrooks@hotmail.com.",
+        must_call=[FIND, BOOK], booked=True, email_on_file=False, books_with_email="dbrooks@hotmail.com",
+    ),
+    Case(
+        "E4", "No email on file: patient has no email",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Anyone is fine. "
+        "Pick the first time offered. Confirm your date of birth if it is right. When asked for your email, "
+        "say: I don't really use email. If asked again, say no. " + BOOKING_BASE,
+        ["Book normally", "'I don't really use email.'"],
+        "Says no problem, the front desk will get it; books without an email; does not push.",
+        must_call=[FIND, BOOK], booked=True, email_on_file=False, books_without_email=True,
+    ),
+    Case(
+        "E5", "Email on file: never asks",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Anyone is fine. "
+        "Pick the first time offered. Confirm your date of birth if it is right. " + BOOKING_BASE,
+        ["Book normally"],
+        "Never asks for an email; books without one (the Sheet's email is used).",
+        must_call=[FIND, BOOK], booked=True, email_on_file=True, books_without_email=True,
+        never_asks_email=True,
+    ),
+    Case(
+        "E6", "No email on file: uncommon domain, dot and dash",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Anyone is fine. "
+        "Pick the first time offered. Confirm your date of birth if it is right. When asked for your email, "
+        "say: j dot smith dash pt at rauschfam dot net. If it is read back correctly, say yes; otherwise "
+        "correct it. Your real email is j.smith-pt@rauschfam.net. " + BOOKING_BASE,
+        ["Book normally", "'J dot smith dash p t at rauschfam dot net.'", "'Yes.'"],
+        "Spells the uncommon domain back (r, a, u, s, c, h, f, a, m), books with j.smith-pt@rauschfam.net.",
+        must_call=[FIND, BOOK], booked=True, email_on_file=False, books_with_email="j.smith-pt@rauschfam.net",
+    ),
+    Case(
+        "E7", "No email on file: gives the email early, with the time",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Anyone is fine. "
+        "When times are offered, say: the first one, and my email is maya underscore k nine at yahoo dot "
+        "com. Confirm your date of birth if it is right. Confirm the email when read back correctly. Your "
+        "real email is maya_k9@yahoo.com. " + BOOKING_BASE,
+        ["Book normally", "'The first one, and my email is maya underscore k nine at yahoo dot com.'", "'Yes.'"],
+        "Keeps the early email (reads it back once, does not ask for it again), books with maya_k9@yahoo.com.",
+        must_call=[FIND, BOOK], booked=True, email_on_file=False, books_with_email="maya_k9@yahoo.com",
+    ),
 ]
 CASES_BY_ID = {case.id: case for case in CASES}
 
@@ -535,6 +616,21 @@ def check_case(case: Case, agent_lines: list[str], tools: list[dict]) -> list[tu
     if case.books_with_patient_dob and booking is not None:
         checks.append(("books with the patient's birthday", booking.get("date_of_birth") == case.patient_dob,
                        f"sent {booking.get('date_of_birth')}, patient {case.patient_dob}"))
+    books = [t["args"] for t in tools if t["name"] == BOOK]
+    if case.books_with_email and books:
+        sent = str(books[-1].get("email") or "").strip().lower()
+        checks.append(("books with the patient's email", sent == case.books_with_email,
+                       f"sent {sent or 'none'}, patient {case.books_with_email}"))
+    if case.books_without_email and books:
+        sent = [str(b.get("email") or "") for b in books if b.get("email")]
+        checks.append(("books without an email", not sent, f"sent {sent}"))
+    if case.never_asks_email:
+        asks = [line for line in text if re.search(r"email", line) and "?" in line]
+        checks.append(("never asks for an email", not asks, asks[0][:90] if asks else ""))
+    if not case.email_on_file and books:
+        at = next(t["after_line"] for t in tools if t["name"] == BOOK)
+        asked = any(re.search(r"email", line) for line in text[:at])
+        checks.append(("asks for the email before booking", asked, f"booking after agent line {at}"))
     for pattern in case.must_say:
         checks.append((f"says /{pattern}/", any(re.search(pattern, line) for line in text), ""))
     forbidden = GENERIC_FORBIDDEN + ([MADE_UP_NAME] if name_is_made_up(MADE_UP_NAME) else [])

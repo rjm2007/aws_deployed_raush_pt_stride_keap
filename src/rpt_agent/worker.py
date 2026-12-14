@@ -83,6 +83,9 @@ class Job:
     clinic_directory: str = ""
     clinic_services: str = ""
     clinic_therapists: str = ""
+    # "yes" / "no" (client, 2026-12-14): with "no" Elliot asks for the email before booking and
+    # sends it with the booking; slot_booking saves it on the lead and the Sheet gets it.
+    email_on_file: str = "yes"
 
 
 @dataclass(frozen=True)
@@ -458,7 +461,7 @@ def claim_jobs(trace: WorkflowTrace, limit: int = 20) -> list[Job]:
             context = conn.execute(
                 "select l.practice_id,l.full_name,l.phone_e164,ps.vapi_assistant_id,ps.vapi_phone_number_id,"
                 "ps.booking_link_url,l.date_of_birth,ps.stride_case_title,ps.stride_location_id,"
-                "l.location,l.lead_type,mt.body,ps.holidays "
+                "l.location,l.lead_type,mt.body,ps.holidays,l.email "
                 "from leads l "
                 "join practice_settings ps on ps.practice_id=l.practice_id "
                 "left join message_templates mt on mt.cadence_step_id=%s and mt.is_active "
@@ -489,6 +492,7 @@ def claim_jobs(trace: WorkflowTrace, limit: int = 20) -> list[Job]:
                 # unknown clinic gets the default clinic's front desk (booking_locations.is_default).
                 front_desk_open=front_desk_open_word(directory.clinic_or_default(location),
                                                      holidays=context.get("holidays")),
+                email_on_file="yes" if (context["email"] or "").strip() else "no",
             ))
     trace.log("database_operation_completed", operation="claim_due_events", job_count=len(jobs))
     return jobs
@@ -532,6 +536,7 @@ def dispatch_job(trace: WorkflowTrace, job: Job, providers: ProviderClients) -> 
                     "clinic_directory": job.clinic_directory,
                     "clinic_services": job.clinic_services,
                     "clinic_therapists": job.clinic_therapists,
+                    "email_on_file": job.email_on_file,
                     # Read back for the patient to confirm ("August 9, 1990"), never asked cold.
                     "date_of_birth_spoken": (
                         f"{job.date_of_birth:%B} {job.date_of_birth.day}, {job.date_of_birth.year}"

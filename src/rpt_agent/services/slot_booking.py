@@ -1372,9 +1372,38 @@ def validate_patient(arguments: dict[str, Any], today: date) -> Patient:
     if dob > today or dob.year < today.year - 120:
         raise ValueError("BAD_DATE_OF_BIRTH: that date of birth is not possible. Confirm it again.")
     email = str(arguments.get("email") or "").strip().lower() or None
-    if email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+    if email and not EMAIL_PATTERN.fullmatch(email):
         raise ValueError("BAD_EMAIL: that email address is not valid. Confirm it or skip it.")
     return Patient(first, last, dob, email)
+
+
+EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def save_given_email(trace: WorkflowTrace, lead_id: str, arguments: dict[str, Any]) -> None:
+    """Keep the email the patient gave (on the call or by text) on the lead, if it has none.
+
+    Client, 2026-12-14: some Sheet rows have no email, so Elliot asks for it before booking. It is
+    saved before the booking runs, in its own transaction, so it stays even when the booking is
+    refused or fails (booking off, slot taken). An email already on file (from the Sheet) is never
+    replaced. The Sheet's empty Email cell is filled by the next snapshot (sheet_direct).
+    """
+    email = str(arguments.get("email") or "").strip().lower()
+    if not email or not EMAIL_PATTERN.fullmatch(email):
+        return
+    try:
+        with transaction() as conn:
+            saved = conn.execute(
+                "update leads set email=%s where id=%s and coalesce(trim(email),'')='' returning id",
+                (email, lead_id),
+            ).fetchone()
+            if saved:
+                enqueue_sheet_update(conn, lead_id=lead_id, event_type="lead_email_given",
+                                     source_key=f"email:{lead_id}")
+        if saved:
+            trace.log("lead_email_saved", lead_id=lead_id)
+    except Exception as exc:  # noqa: BLE001 - never stop the booking over the email
+        trace.log("lead_email_save_failed", lead_id=lead_id, error_category=type(exc).__name__)
 
 
 def parse_clock(value: str) -> clock_time:
@@ -1753,6 +1782,8 @@ def book_slot(
                          settings=settings, providers=providers, source=source, _deadline=deadline)
 
     call_key = call_id or f"direct:{lead_id}"
+    if may_wait:  # first pass only; a retry after waiting has already saved it
+        save_given_email(trace, lead_id, arguments)
     raw_date = str(arguments.get("date") or "").strip()
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
         raise ValueError("BAD_DATE: send the appointment date as YYYY-MM-DD.")
