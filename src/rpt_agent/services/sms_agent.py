@@ -61,8 +61,11 @@ from .sms_agent_tools import (
     LiveTools,
     SandboxTools,
     ToolResult,
+    _asked_email,
     call_tool,
     clear_no,
+    email_pending,
+    texted_email,
 )
 
 __all__ = [
@@ -138,6 +141,8 @@ class SandboxSetup:
     # 'auto' (status Needs attention = a full review) | 'none' | 'front_desk' (only Elliot's own
     # front-desk card: booking by text goes on; ls-01) | 'full'. sms_agent_sandbox_setup.
     open_review: str = "auto"
+    # False: the made-up lead has no email, so Elliot asks for one before the card (2026-12-14).
+    email_on_file: bool = True
 
 
 # --- prompt and tool files (read once per process) ---------------------------------------------------
@@ -610,6 +615,26 @@ def _latest_patient(history: list[Turn]) -> int | None:
     return max((i for i, turn in enumerate(history) if turn.role == "patient"), default=None)
 
 
+def _spoken_email_reply(history: list[Turn]) -> bool:
+    """The answer to our email question has no @ but reads like one said aloud ("jane dot doe at
+    gmail dot com"): code cannot write it, so the model books it (book_on_yes steps aside)."""
+    asked = max((i for i, turn in enumerate(history) if _asked_email(turn)), default=None)
+    if asked is None:
+        return False
+    replies = [t.text.lower() for t in history[asked + 1:] if t.role == "patient"]
+    return bool(replies) and "@" not in replies[0] and bool(re.search(r"\bat\b", replies[0])) \
+        and bool(re.search(r"\bdot\b|\.", replies[0]))
+
+
+def answers_email_question(history: list[Turn]) -> bool:
+    """The patient's latest text answers our email question: the model reads it (a wrong-looking
+    email is asked once more, step 5a) and sends the card itself."""
+    latest = _latest_patient(history)
+    before = max((i for i, turn in enumerate(history[:latest or 0]) if turn.role == "elliot"),
+                 default=None)
+    return before is not None and _asked_email(history[before])
+
+
 def said_yes_to_card(history: list[Turn]) -> bool:
     """Elliot's last text is the read-back card and the patient's latest text is a plain yes."""
     last = max((i for i, turn in enumerate(history) if turn.role == "elliot"), default=None)
@@ -662,6 +687,13 @@ def book_on_yes(lead: LeadView, history: list[Turn], tools: AgentTools, *, now: 
         return []
     arguments = {"date": day.isoformat(), "time": card["time"], "therapist": card["therapist"],
                  "clinic": card["clinic"], "service": card["service"]}
+    if not lead.email_on_file:
+        # The email they texted goes with the booking (2026-12-14); one written the spoken way is
+        # left to the model, which turns it into an address (prompt step 5a).
+        if (email := texted_email(history)):
+            arguments["email"] = email
+        elif _spoken_email_reply(history):
+            return []
     results = [call_tool(tools, "book_visit", arguments, trace)]
     if results[-1].code == "IN_PROGRESS":
         results.append(call_tool(tools, "book_visit", arguments, trace))
@@ -678,7 +710,8 @@ def card_after_birthday(lead: LeadView, history: list[Turn], tools: AgentTools, 
     """The patient answered our date of birth question (it names the time) and the chat now has a
     confirmed date of birth: confirm_visit for that time. Not when their text also changes the
     pick, says no, or a card already went after the question."""
-    if settled.confirmed is None:
+    if settled.confirmed is None or email_pending(lead, history) or (
+            not lead.email_on_file and answers_email_question(history)):
         return []
     asked = max((index for index, turn in enumerate(history) if turn.role == "elliot"
                  and texts.parse_birthday_question(turn.text)), default=None)
@@ -1038,6 +1071,7 @@ def sandbox_lead(setup: SandboxSetup) -> LeadView:
         review_reason="made-up review (test chat)" if status == "needs_attention" else "",
         booked_visit="booked (test chat: no visit details set)" if status == "booked" else "",
         recent_calls=[],
+        email_on_file=setup.email_on_file and not new,
     ), setup)
 
 

@@ -1298,3 +1298,60 @@ def test_live_failed_booking_text_counts_as_a_hand_off_in_the_same_reply(monkeyp
     tools.done_here.add(sms_agent_tools.BOOKING_FRONT_DESK)  # what _book_visit adds with the text
     person = call_tool(tools, "hand_off", {"reason": "wants_person"})
     assert person.code == "ALREADY_HANDED_OFF" and opened == []
+
+
+def test_book_visit_sends_the_texted_email_and_none_when_null(monkeypatch):
+    """Client, 2026-12-14: the email texted for the paperwork goes to the booking engine, which
+    keeps it on a lead with none and sends it to Stride (slot_booking.save_given_email)."""
+    from contextlib import contextmanager
+
+    booked: list = []
+    module = slot_booking_module()
+    monkeypatch.setattr(module, "book_slot",
+                        lambda *a, **k: booked.append(k["arguments"]) or "BOOKED: done")
+
+    @contextmanager
+    def draft_only():
+        raise RuntimeError("no db in this test")
+        yield  # pragma: no cover
+
+    def book(**arguments):
+        tools = LiveTools(WorkflowTrace("test", "test"),
+                          lead_id="00000000-0000-0000-0000-000000000001", job_id=1, lead=lead(),
+                          history=ANSWERED)
+        monkeypatch.setattr(tools, "_conn", draft_only)
+        return call_tool(tools, "book_visit", {**BOOK_ARGS, **arguments})
+
+    assert book(email=" jane.doe@gmail.com ").code == "BOOKED"
+    assert booked[-1]["email"] == "jane.doe@gmail.com"
+    for empty in (None, ""):
+        book(email=empty)
+        assert "email" not in booked[-1]
+
+
+def test_sandbox_book_visit_refuses_a_bad_email_like_the_real_booking(monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def no_conn():
+        yield None
+
+    tools = SandboxTools(WorkflowTrace("test", "test"), lead=lead(), history=ANSWERED,
+                         practice_id=1, now_local=None)
+    monkeypatch.setattr(tools, "_conn", no_conn)
+    monkeypatch.setattr(tools, "_context", lambda conn, clinic, service: None)
+    monkeypatch.setattr(tools, "_earlier_failures", lambda code: 0)
+    result = call_tool(tools, "book_visit", {**BOOK_ARGS, "email": "jane at gmail"})
+    assert result.code == "BAD_EMAIL"
+
+
+def test_book_visit_schema_has_a_nullable_required_email():
+    import json
+    from pathlib import Path
+
+    tools = json.loads(Path("config/sms_agent_tools.json").read_text())
+    book = next(t for t in (tools if isinstance(tools, list) else tools["tools"])
+                if t["name"] == "book_visit")
+    assert book["parameters"]["properties"]["email"]["type"] == ["string", "null"]
+    assert "email" in book["parameters"]["required"]  # strict mode: every property required
+    assert "BAD_EMAIL" in book["description"]

@@ -360,6 +360,15 @@ def test_context_block_has_the_lead_and_never_a_phone():
     assert "+1" not in context
 
 
+def test_context_says_whether_an_email_is_on_file_but_never_the_email():
+    """Client, 2026-12-14: with "no" Elliot asks for the email before the card."""
+    for on_file, word in ((True, "yes"), (False, "no")):
+        client = FakeClient(text("Hi"))
+        run(client, lead=lead(email_on_file=on_file))
+        context = client.responses.requests[0]["input"][1]["content"]
+        assert f"Email on file: {word}" in context and "@" not in context
+
+
 def test_context_names_a_front_desk_only_review_so_booking_goes_on():
     # Owner, 2026-11-02: Elliot's own front-desk card (insurance, ...) does not stop booking; the
     # model must not read it as "waiting for staff review".
@@ -1464,3 +1473,48 @@ def test_an_answer_after_the_english_only_text_drops_its_own_copy_of_it():
         "hand_off", "", "HANDED_OFF", reason="other_language")])
     assert not sms_agent.english_only_sent([sms_agent.AgentAction(
         "hand_off", "", "HANDED_OFF", reason="insurance")])
+
+
+# --- email step (client, 2026-12-14): asked before the card, sent with the booking ---------------
+
+class EmailTools(FakeTools):
+    def book_visit(self, *, date, time, therapist=None, first_name=None, last_name=None,
+                   date_of_birth=None, clinic=None, service=None, email=None):
+        return self._reply("book_visit", date=date, time=time, email=email)
+
+
+def test_a_yes_to_the_card_books_with_the_email_they_texted():
+    from rpt_agent.services.sms_agent import book_on_yes
+
+    said = [Turn("elliot", "What's the best email for your new patient paperwork?", None),
+            Turn("patient", "It's Jane.Casey@Gmail.com", None), *YES_TO_CARD]
+    tools = EmailTools()
+    book_on_yes(lead(email_on_file=False), said, tools, now=NOW)
+    assert tools.calls[0][1]["email"] == "jane.casey@gmail.com"
+    tools = EmailTools()  # on file: the email on file stays, nothing is sent
+    book_on_yes(lead(email_on_file=True), said, tools, now=NOW)
+    assert tools.calls[0][1]["email"] is None
+
+
+def test_a_spoken_email_is_left_to_the_model_to_book():
+    from rpt_agent.services.sms_agent import book_on_yes
+
+    said = [Turn("elliot", "What's the best email for your new patient paperwork?", None),
+            Turn("patient", "jane dot casey at yahoo dot com", None), *YES_TO_CARD]
+    tools = EmailTools()
+    assert book_on_yes(lead(email_on_file=False), said, tools, now=NOW) == []
+    assert tools.calls == []
+
+
+def test_the_card_waits_for_the_email_question_and_its_answer():
+    from rpt_agent.services.sms_agent import answers_email_question, email_pending
+
+    no_email = lead(email_on_file=False)
+    assert email_pending(no_email, BIRTHDAY_YES)  # not asked yet: the model asks first
+    assert not email_pending(lead(email_on_file=True), BIRTHDAY_YES)
+    asked = [*BIRTHDAY_YES, Turn("elliot", "Thanks! What's the best email for your paperwork?", None)]
+    assert not email_pending(no_email, asked)
+    answered = [*asked, Turn("patient", "janecaseygmail.com", None)]
+    assert answers_email_question(answered)  # the model reads it (asks once more if wrong)
+    early = [Turn("patient", "mornings please, my email is casey77@outlook.com", None), *BIRTHDAY_YES]
+    assert not email_pending(no_email, early)  # given before we asked: never asked again

@@ -364,7 +364,7 @@ class AgentTools(Protocol):
     def book_visit(self, *, date: str, time: str, therapist: str | None = None,
                    first_name: str | None = None, last_name: str | None = None,
                    date_of_birth: str | None = None, clinic: str | None = None,
-                   service: str | None = None) -> ToolResult: ...
+                   service: str | None = None, email: str | None = None) -> ToolResult: ...
     def report_outcome(self, *, status: str, notes: str | None = None,
                        callback_type: str | None = None, delay_minutes: Any = None,
                        callback_datetime_iso: str | None = None) -> ToolResult: ...
@@ -574,6 +574,36 @@ def hand_off_code(reason: str) -> str:
 
 # confirm_visit before a date of birth is confirmed: code texts the question naming the time
 # (2026-11-04); the model adds nothing.
+# Client, 2026-12-14: with no email on file Elliot asks for one before the card (prompt step 5a).
+_EMAIL_IN_TEXT = re.compile(r"[^\s@,;:<>()\[\]\"']+@[^\s@,;:<>()\[\]\"']+\.[a-z]{2,}", re.IGNORECASE)
+
+
+def _asked_email(turn: Turn) -> bool:
+    lowered = turn.text.lower()
+    return turn.role == "elliot" and "email" in lowered and "?" in turn.text
+
+
+def texted_email(history: list[Turn]) -> str | None:
+    """The latest email the patient typed in this chat ("jane.doe@gmail.com"), lower case."""
+    for turn in reversed(history):
+        if turn.role == "patient" and (found := _EMAIL_IN_TEXT.findall(turn.text or "")):
+            return found[-1].strip(".").lower()
+    return None
+
+
+def email_pending(lead: LeadView, history: list[Turn]) -> bool:
+    """No email on file, and the chat has neither asked for one nor got one: the model asks first,
+    so code sends no card yet (card_after_birthday)."""
+    return not lead.email_on_file and texted_email(history) is None and not any(
+        _asked_email(turn) for turn in history)
+
+
+EMAIL_QUESTION = "What's the best email for your new patient paperwork?"
+EMAIL_ASKED = ("NEED_EMAIL: no card yet: our question for their email (for the new patient paperwork) "
+               "was texted to the patient word for word. Add nothing (NO_REPLY, or only \"Thanks!\" "
+               "after their date of birth). When they answer, call confirm_visit again for this time.")
+
+
 BIRTH_DATE_ASKED = ("NEED_BIRTH_DATE: no card yet: our date of birth question for this time was texted "
                     "to the patient word for word. Add nothing (NO_REPLY): never ask for the date of "
                     "birth in your own words.")
@@ -824,11 +854,12 @@ class _BaseTools:
     def book_visit(self, *, date: str, time: str, therapist: str | None = None,
                    first_name: str | None = None, last_name: str | None = None,
                    date_of_birth: str | None = None, clinic: str | None = None,
-                   service: str | None = None) -> ToolResult:
+                   service: str | None = None, email: str | None = None) -> ToolResult:
         try:
             result = self._book_visit(date=date, time=time, therapist=therapist,
                                       first_name=first_name, last_name=last_name,
-                                      date_of_birth=date_of_birth, clinic=clinic, service=service)
+                                      date_of_birth=date_of_birth, clinic=clinic, service=service,
+                                      email=email)
         except (ValueError, slot_booking.BookingToolError) as exc:
             result = ToolResult(str(exc), "book", f"book_visit: {str(exc).split(':', 1)[0]}")
         return self._stop_repeated_failure(result)
@@ -892,6 +923,11 @@ class _BaseTools:
             # x-04 (2026-11-03): the first name comes before the card, never after the yes.
             return ToolResult(MISSING_FIRST_NAME_CARD, "confirm_visit",
                               "No card: no first name yet")
+        if email_pending(self.lead, self.history):
+            # Client, 2026-12-14: no email on file and none asked for or given yet: our question
+            # goes first, word for word (a gpt-5.5 run once skipped the prompt's step 5a).
+            return ToolResult(EMAIL_ASKED, "confirm_visit", "No card: asked for the email first",
+                              fixed_texts=[EMAIL_QUESTION], send_last=True)
         card = texts.confirm_card(slot["local_date"], slot["local_time"], slot["display_name"],
                                   context.location["name"], service=shown)
         if last_elliot_text(self.history).strip() == card.strip():
@@ -1097,7 +1133,7 @@ class LiveTools(_BaseTools):
     def _book_visit(self, *, date: str, time: str, therapist: str | None = None,
                     first_name: str | None = None, last_name: str | None = None,
                     date_of_birth: str | None = None, clinic: str | None = None,
-                    service: str | None = None) -> ToolResult:
+                    service: str | None = None, email: str | None = None) -> ToolResult:
         card, refused = self._guard(date, time, therapist, clinic, service)
         if refused:
             return refused
@@ -1114,6 +1150,10 @@ class LiveTools(_BaseTools):
         }
         if card.get("service"):
             arguments["case_type"] = card["service"]  # the service on the card the patient took
+        if (email or "").strip():
+            # The email they texted (2026-12-14): checked by book_slot (BAD_EMAIL), kept on a lead
+            # with none and sent to Stride with the new patient.
+            arguments["email"] = email.strip()
         when = f"{_summary_when(card['date'], card['clock'])} with {card['therapist']}"
         if differs:
             when += " (date of birth differs from our records: the patient's was used)"
@@ -1357,7 +1397,7 @@ class SandboxTools(_BaseTools):
     def _book_visit(self, *, date: str, time: str, therapist: str | None = None,
                     first_name: str | None = None, last_name: str | None = None,
                     date_of_birth: str | None = None, clinic: str | None = None,
-                    service: str | None = None) -> ToolResult:
+                    service: str | None = None, email: str | None = None) -> ToolResult:
         card, refused = self._guard(date, time, therapist, clinic, service)
         if refused:
             return refused
@@ -1371,7 +1411,8 @@ class SandboxTools(_BaseTools):
             # The same checks the real booking makes on the name and birthday (the birthday against
             # the real date, like book_slot: the test clock may be pinned earlier).
             slot_booking.validate_patient(
-                {"first_name": first_name, "last_name": last_name, "date_of_birth": dob},
+                {"first_name": first_name, "last_name": last_name, "date_of_birth": dob,
+                 "email": email or ""},
                 self.birthday_today())
             slot = slot_booking.open_slot(conn, context, "sandbox", card["date"], card["clock"],
                                           card["therapist"])

@@ -3356,3 +3356,23 @@ must reach our database and show in the Google Sheet; Keap needs no change now.
   `test_slot_booking_integration.py` (saved, never replaced, kept when booking is refused, bad email not
   saved, snapshot carries it), `test_worker.py` (`email_on_file`). Voice cases E1-E7 (`scripts/voice_tests`,
   `--prompt-file` to test a prompt file against a saved assistant's tools).
+
+### 2026-12-15 — Email step in the SMS agent; voice cases E8, V6, V6b (built, tested in the sandbox)
+
+Same client requirement as the voice agent (2026-12-14), for Elliot by text.
+- Context line "Email on file: yes|no" (`LeadView.email_on_file`, from `leads.email`; "no" for someone new;
+  the address is never shown). Test chat: `SandboxSetup.email_on_file` (default yes).
+- `book_visit` has a required, nullable `email` (strict schema), passed to `book_slot`, which checks it
+  (BAD_EMAIL) and keeps it on a lead with none (`save_given_email`, 2026-12-14). Sandbox checks it the same way.
+- Prompt step 5a: with no email on file, ask once after the date of birth, before the card ("What's the best
+  email for your new patient paperwork?"); typed, so no read-back; spoken style ("dot", "at") converted;
+  a clearly wrong one asked once more; a skip never pushed. On file: never asked; a new one texted gets a
+  pointer to the front desk (not a promise: `_FRONT_DESK_PROMISE`).
+- Code guards (a gpt-5.5 run once skipped step 5a): `confirm_visit` texts `EMAIL_QUESTION` itself and replies
+  NEED_EMAIL while `email_pending` (no email on file, none asked for or given); `card_after_birthday` waits for
+  the email question and leaves the answer to the model (`answers_email_question`); `book_on_yes` passes the
+  email the patient typed (`texted_email`) and leaves a spoken-style one to the model (`_spoken_email_reply`).
+- Tests: `test_sms_agent.py`, `test_sms_agent_tools.py`. Real-model sandbox runs on demo (workspace
+  `Reference/SMS/sms-tests-2026-12-15/`): 7 email cases x2 = 14/14; 29 earlier cases on old vs new code: 27
+  identical, 2 normal model variation. Voice: E8 (a fix given with the "no"), V6 / V6b ("no ... bye" at
+  "Shall I book it?" gets the callback question) for the copy agent's prompt.

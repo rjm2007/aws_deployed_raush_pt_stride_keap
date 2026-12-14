@@ -49,6 +49,9 @@ class LeadView:
     # Every open review is Elliot's own front-desk card for something he does not handle
     # (insurance, a person, ...): booking by text goes on (owner, 2026-11-02, review.py).
     front_desk_only: bool = False
+    # Client, 2026-12-14: with no email on file Elliot asks for one before the visit card and
+    # sends it with book_visit (slot_booking.save_given_email keeps it on the lead and the Sheet).
+    email_on_file: bool = True
 
     @property
     def booking_paused(self) -> bool:
@@ -131,7 +134,7 @@ def _role(direction: str, sender: str | None) -> str:
 # --- live ------------------------------------------------------------------------------------------
 
 LEAD_SQL = """
-select l.id,l.practice_id,l.first_name,l.last_name,l.full_name,l.date_of_birth,l.location,
+select l.id,l.practice_id,l.first_name,l.last_name,l.full_name,l.date_of_birth,l.location,l.email,
        l.lead_type,l.status,l.cadence_state,l.needs_review,l.review_reason,
        (select r.code from lead_reviews r where r.lead_id=l.id and r.resolved_at is null
          order by r.flagged_at,r.id limit 1) as review_code,
@@ -198,6 +201,7 @@ def load_live(conn, lead_id: str, *, now: datetime | None = None,
         booked_visit=booked_visit(conn, row, now),
         recent_calls=recent_calls(conn, lead_id, tz=calling),
         front_desk_only=front_desk_only,
+        email_on_file=bool((row.get("email") or "").strip()),
     )
     return LiveContext(
         lead=lead, history=text_history(conn, lead_id, up_to_inbound_id=up_to_inbound_id),
@@ -325,6 +329,8 @@ def context_block(lead: LeadView, *, now: datetime, front_desk_open: bool,
     if lead.date_of_birth and not lead.is_new_person:
         lines.append("- Birthday on file: yes (check_birthday compares; you never see or say it)")
     lines.append(f"- Date of birth confirmed in this chat: {birthday_confirmed or 'no'}")
+    # The address itself is never shown (like the birthday): only whether to ask for one.
+    lines.append(f"- Email on file: {'yes' if lead.email_on_file and not lead.is_new_person else 'no'}")
     lines += [
         f"- Clinic: {lead.clinic or 'unknown'}",
         f"- Service: {lead.service or 'unknown'}",

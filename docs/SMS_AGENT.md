@@ -4,6 +4,8 @@ A patient texts the clinic number; Elliot answers by text, answers questions and
 Evaluation with the same business rules as voice Elliot, but written for text. Plan, decisions and owner
 questions: `../../SMS-Agent-Plan.md` (workspace `demo/SMS-Agent-Plan.md`). Demo only; production later.
 
+Status (2026-12-15): email step (Context "Email on file", book_visit `email`, prompt step 5a, NEED_EMAIL
+from confirm_visit); see context/PROJECT_CONTEXT.md 2026-12-15.
 Status (2026-11-03): birthday step rebuilt (below, "Birthday step"), not committed or deployed.
 Status (2026-11-02): built and integrated on branch `feature/own-postgres`, not committed, not deployed,
 off by default (`SMS_AGENT_ENABLED`, `SMS_AGENT_TEST_ENABLED`). Unit and local-Postgres tests pass; the

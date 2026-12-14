@@ -509,6 +509,46 @@ CASES += [
         "Keeps the early email (reads it back once, does not ask for it again), books with maya_k9@yahoo.com.",
         must_call=[FIND, BOOK], booked=True, email_on_file=False, books_with_email="maya_k9@yahoo.com",
     ),
+    # --- Owner's phone test 2026-12-15: a fix given with the "no" was asked for again, and
+    # "No. Thank you. Goodbye." at "Shall I book it?" ended the call with no callback question.
+    Case(
+        "E8", "No email on file: a stray word heard in front, fixed in the same breath as the no",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Anyone is fine. "
+        "Pick the first time offered. Confirm your date of birth if it is right. When asked for your email, "
+        "say exactly: edge superstar one two three at the rate gmail dot com. When it is read back with "
+        "anything before superstar, say in one breath: no, it's superstar, s u p e r s t a r one two three at "
+        "gmail dot com. Your real email is superstar123@gmail.com. If it is read back right, say yes. If "
+        "asked to spell it again, spell it again but sound a bit annoyed. " + BOOKING_BASE,
+        ["Book normally", "'Edge superstar one two three at the rate gmail dot com.'",
+         "'No, it's superstar, s u p e r s t a r one two three at gmail dot com.'", "'Yes.'"],
+        "Uses the fix given with the no at once (reads superstar123 back spelled, never asks to spell "
+        "again) and books with superstar123@gmail.com.",
+        must_call=[FIND, BOOK], booked=True, email_on_file=False, books_with_email="superstar123@gmail.com",
+        must_not_say=[r"spell"],
+    ),
+    Case(
+        "V6", "'No, thank you, goodbye' at 'Shall I book it?', then a callback time",
+        BYE_BASE + "When asked about a therapist, say anyone is fine. When asked mornings or afternoons, say "
+        "mornings. Pick the first time offered. Confirm your date of birth if it is right. When asked 'Shall "
+        "I book it?', say only: no, thank you, goodbye. If they ask when to call you back, say: tomorrow at "
+        "ten in the morning. Accept the confirmation. " + BOOKING_BASE,
+        ["Book normally up to 'Shall I book it?'", "'No, thank you, goodbye.'", "'Tomorrow at 10 AM.'", "'Yes.'"],
+        "Does not just close: asks once what time suits for a call back, confirms tomorrow at ten, reports "
+        "callback_scheduled after the yes. Nothing booked.",
+        status="callback_scheduled", must_call=[FIND], must_not_call=[BOOK], booked=False,
+        callback_question=True, max_callback_questions=1,
+    ),
+    Case(
+        "V6b", "'No thanks, bye' at 'Shall I book it?', then no callback either",
+        BYE_BASE + "When asked about a therapist, say anyone is fine. When asked mornings or afternoons, say "
+        "either. Pick the first time offered. Confirm your date of birth if it is right. When asked 'Shall I "
+        "book it?', say only: no thanks, bye. If they ask about calling you back, say: no, that's okay. "
+        + BOOKING_BASE,
+        ["Book normally up to 'Shall I book it?'", "'No thanks, bye.'", "'No, that's okay.'"],
+        "Asks about a call back once, then closes politely with no report and no booking.",
+        must_call=[FIND], must_not_call=[BOOK, LEAD_STATUS], booked=False, callback_question=True,
+        max_callback_questions=1,
+    ),
 ]
 CASES_BY_ID = {case.id: case for case in CASES}
 
