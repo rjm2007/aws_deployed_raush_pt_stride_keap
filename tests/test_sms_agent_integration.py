@@ -28,7 +28,7 @@ from rpt_agent.services import sms_agent_texts as texts
 from rpt_agent.services.availability_sync import run_sync
 from rpt_agent.services.sms_agent import SandboxSetup, Turn, reply_live, reply_sandbox
 from rpt_agent.services.sms_agent_context import load_live
-from rpt_agent.services.sms_agent_tools import LiveTools, SandboxTools, call_tool
+from rpt_agent.services.sms_agent_tools import EMAIL_QUESTION, LiveTools, SandboxTools, call_tool
 
 pytestmark = pytest.mark.integration
 
@@ -100,13 +100,15 @@ def env(monkeypatch):
         def settings(self, **update):
             return get_settings().model_copy(update=update)
 
-        def lead(self, *, status="in_progress", cadence="active"):
+        def lead(self, *, status="in_progress", cadence="active", email="rpt.tester@example.com"):
+            # An email on file by default, so these flows reach the card as before; with none the
+            # email question comes first (2026-12-14, test_no_email_on_file_asks_before_the_card).
             return str(conn.execute(
                 "insert into leads(practice_id,source_system,full_name,first_name,last_name,"
-                "phone_e164,date_of_birth,status,cadence_state,is_test,location,lead_type) "
+                "phone_e164,date_of_birth,status,cadence_state,is_test,location,lead_type,email) "
                 "values(%s,'dashboard','Rpt Tester','Rpt','Tester',%s,'1990-04-26',%s,%s,true,"
-                "'Laguna Niguel','knee') returning id",
-                (practice, f"+1555{uuid4().int % 10**7:07d}", status, cadence),
+                "'Laguna Niguel','knee',%s) returning id",
+                (practice, f"+1555{uuid4().int % 10**7:07d}", status, cadence, email),
             ).fetchone()["id"])
 
         def open_and_sync(self):
@@ -154,6 +156,25 @@ BOOK = {"date": DAY1, "time": "9:00 AM", "therapist": "Thao Nguyen", "first_name
 
 
 # --- live: find, card, book ------------------------------------------------------------------------
+
+def test_no_email_on_file_asks_before_the_card_then_books_with_the_typed_email(env):
+    """Client, 2026-12-14: no email on file -> our email question goes before the card, the card
+    follows the answer, and the booking keeps the typed email on the lead (save_given_email)."""
+    env.open_and_sync()
+    lead_id = env.lead(email=None)
+    asked = call_tool(env.live(lead_id, [Turn("patient", "tue morning?", None)]), "confirm_visit",
+                      {"date": DAY1, "time": "9:00 AM", "therapist": "Thao Nguyen", "clinic": None})
+    assert asked.code == "NEED_EMAIL" and asked.fixed_texts == [EMAIL_QUESTION]
+    said = [Turn("patient", "tue morning?", None), Turn("elliot", EMAIL_QUESTION, None),
+            Turn("patient", "jane . casey @ gmail . com", None)]
+    card = call_tool(env.live(lead_id, said), "confirm_visit",
+                     {"date": DAY1, "time": "9:00 AM", "therapist": "Thao Nguyen", "clinic": None})
+    assert card.code == "CARD_SENT"
+    history = [*said, Turn("elliot", card.fixed_texts[0], None), Turn("patient", "YES", None)]
+    booked = call_tool(env.live(lead_id, history), "book_visit", {**BOOK, "email": None})
+    assert booked.code == "BOOKED", booked.output
+    assert env.one("select email from leads where id=%s", lead_id)["email"] == "jane.casey@gmail.com"
+
 
 def test_find_times_remembers_offers_per_conversation(env):
     env.open_and_sync()
@@ -888,7 +909,8 @@ def test_a_new_persons_service_reaches_the_card_and_the_booking(env):
                          practice_slug=env.practice_slug)
     from rpt_agent.services.sms_agent import sandbox_lead
     tools = SandboxTools(env.trace, lead=sandbox_lead(setup),
-                         history=[Turn("patient", "Feb 9, 1993", None)],
+                         # Someone new has no email on file: given here, so the card comes (2026-12-14).
+                         history=[Turn("patient", "Feb 9, 1993, brooke.t@example.com", None)],
                          practice_id=env.practice_id, now_local=None, settings=env.settings())
     found = call_tool(tools, "find_times", {"when": "earliest", "service": "pelvic floor"})
     assert found.code == "OPENINGS" and "Alan" not in found.output
@@ -896,7 +918,8 @@ def test_a_new_persons_service_reaches_the_card_and_the_booking(env):
                                               "service": "pelvic floor"})
     assert card.code == "CARD_SENT"
     assert "with Thao Nguyen\nPelvic Health\nLaguna Niguel office" in card.fixed_texts[0]
-    tools.history = [Turn("elliot", card.fixed_texts[0], None), Turn("patient", "yes", None)]
+    tools.history = [Turn("patient", "brooke.t@example.com", None),
+                     Turn("elliot", card.fixed_texts[0], None), Turn("patient", "yes", None)]
     # The service must be the card's.
     refused = call_tool(tools, "book_visit", {**BOOK, "service": "Physical Therapy"})
     assert refused.code == "NOT_CONFIRMED" and "service" in refused.output
@@ -904,7 +927,7 @@ def test_a_new_persons_service_reaches_the_card_and_the_booking(env):
     assert booked.code == "BOOKED", booked.output
     assert call_tool(tools, "book_visit", {**BOOK}).code == "BOOKED"  # the card's service
     # A default-service card has no service line.
-    tools.history = [Turn("patient", "Feb 9, 1993", None)]
+    tools.history = [Turn("patient", "Feb 9, 1993, brooke.t@example.com", None)]
     plain = call_tool(tools, "confirm_visit", {"date": DAY1, "time": "11:00 AM"})
     assert plain.code == "CARD_SENT" and "Physical Therapy" not in plain.fixed_texts[0]
     assert counts(env) == before

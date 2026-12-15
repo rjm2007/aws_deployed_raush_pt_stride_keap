@@ -467,9 +467,10 @@ def build_sheet_snapshot(
     if "value_kept" in pending and (values := _kept_values(conn, lead)):
         # Direct mode only (sheet_direct._restore_values), like the Name; n8n ignores the key.
         sheet["kept"] = values
-    if (email := str(lead.get("email") or "").strip()):
-        # Direct mode only (sheet_direct.apply_snapshot): fills the row's Email cell when it is
-        # empty, e.g. with the email the patient gave Elliot on the call (client, 2026-12-14).
+    if "lead_email_given" in pending and (email := str(lead.get("email") or "").strip()):
+        # Direct mode only (sheet_direct.apply_snapshot): the email the patient gave Elliot on a call
+        # or by text goes into the row's EMPTY Email cell, once (client, 2026-12-14). Only with that
+        # update (2026-12-15 review): on every snapshot it wrote back an email staff had deleted.
         sheet["fill_email"] = email
     # Lead Status always mirrors the dashboard column (client decision 2026-10-15), so a pause, a
     # resolved review or a board move shows in the Sheet too, and "Needs Review" never sticks.

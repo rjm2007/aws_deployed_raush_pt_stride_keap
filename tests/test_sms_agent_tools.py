@@ -1355,3 +1355,45 @@ def test_book_visit_schema_has_a_nullable_required_email():
     assert book["parameters"]["properties"]["email"]["type"] == ["string", "null"]
     assert "email" in book["parameters"]["required"]  # strict mode: every property required
     assert "BAD_EMAIL" in book["description"]
+
+
+def test_a_second_bad_email_books_without_it_never_a_hand_off(monkeypatch):
+    """2026-12-15 review: two bad emails handed the whole booking to the front desk."""
+    from contextlib import contextmanager
+
+    sent: list = []
+    module = slot_booking_module()
+
+    def book_slot(*a, **k):
+        sent.append(k["arguments"].get("email"))
+        if k["arguments"].get("email"):
+            raise ValueError("BAD_EMAIL: that email address is not valid. Confirm it or skip it.")
+        return "BOOKED: done"
+
+    monkeypatch.setattr(module, "book_slot", book_slot)
+
+    @contextmanager
+    def draft_only():
+        raise RuntimeError("no db in this test")
+        yield  # pragma: no cover
+
+    tools = LiveTools(WorkflowTrace("test", "test"), lead_id="00000000-0000-0000-0000-000000000001",
+                      job_id=1, lead=lead(), history=ANSWERED)
+    monkeypatch.setattr(tools, "_conn", draft_only)
+    monkeypatch.setattr(tools, "_earlier_failures", lambda code: 0)
+    first = call_tool(tools, "book_visit", {**BOOK_ARGS, "email": "jane@gmail"})
+    assert first.code == "BAD_EMAIL"
+    second = call_tool(tools, "book_visit", {**BOOK_ARGS, "email": "jane@gmail"})
+    assert second.code == "BOOKED" and sent[-1] is None
+
+
+def test_only_a_real_email_question_counts_as_asked_and_spaced_emails_are_read():
+    from rpt_agent.services.sms_agent_tools import _asked_email, texted_email
+
+    assert not _asked_email(Turn("elliot", "Yes, the paperwork is sent by email. Does that work?", None))
+    for asked in ("Thanks! What's the best email for your new patient paperwork?",
+                  "That doesn't look quite right, could you send it again?"):
+        assert _asked_email(Turn("elliot", asked, None))
+    said = [Turn("patient", "sure it's jane . casey @ gmail . com thanks", None)]
+    assert texted_email(said) == "jane.casey@gmail.com"
+    assert texted_email([Turn("patient", "Done. Thanks. 9am works", None)]) is None

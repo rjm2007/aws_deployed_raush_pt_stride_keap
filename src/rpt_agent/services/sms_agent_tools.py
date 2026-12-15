@@ -85,8 +85,9 @@ KINDS = {
 # book_visit refusals that come back when the model asks again (2026-11-03 test chat: "send your date
 # of birth with the year" and the same card, over and over). The second one for the same reason in a
 # chat hands off to the front desk instead (booking_problem).
-REPEATED_FAILURES = frozenset({"BAD_DATE_OF_BIRTH", "NOT_CONFIRMED", "MISSING_NAME", "BAD_NAME",
-                               "BAD_EMAIL"})
+REPEATED_FAILURES = frozenset({"BAD_DATE_OF_BIRTH", "NOT_CONFIRMED", "MISSING_NAME", "BAD_NAME"})
+# The email is optional (2026-12-15 review): a bad one never hands the booking to the front desk;
+# the second one in a chat books at once without it (book_visit).
 FAILURE_LIMIT = 2
 FAILURE_WINDOW = timedelta(hours=24)
 # Booking replies after which the patient is told the front desk will take care of it (the booking
@@ -578,15 +579,28 @@ def hand_off_code(reason: str) -> str:
 _EMAIL_IN_TEXT = re.compile(r"[^\s@,;:<>()\[\]\"']+@[^\s@,;:<>()\[\]\"']+\.[a-z]{2,}", re.IGNORECASE)
 
 
+# Elliot asking for the email (EMAIL_QUESTION, the model's own wording, or the once-more ask), not any
+# question that mentions email ("paperwork comes by email, does that work?": 2026-12-15 breaker s7).
+_EMAIL_ASK = re.compile(r"best email|your email|email address|which email|what(?:'s| is) (?:the |a |an )?"
+                        r"(?:best )?email|send (?:it|that|your email) again|send me your email")
+
+
 def _asked_email(turn: Turn) -> bool:
-    lowered = turn.text.lower()
-    return turn.role == "elliot" and "email" in lowered and "?" in turn.text
+    if turn.role != "elliot":
+        return False
+    questions = re.findall(r"[^.!?\n]*\?", turn.text.lower())
+    return any(_EMAIL_ASK.search(q) for q in questions)
 
 
 def texted_email(history: list[Turn]) -> str | None:
     """The latest email the patient typed in this chat ("jane.doe@gmail.com"), lower case."""
     for turn in reversed(history):
-        if turn.role == "patient" and (found := _EMAIL_IN_TEXT.findall(turn.text or "")):
+        if turn.role != "patient" or "@" not in (turn.text or ""):
+            continue
+        # "jane . casey @ gmail . com" is jane.casey@gmail.com (2026-12-15 breaker s12).
+        text = re.sub(r"\s*@\s*", "@", turn.text)
+        text = re.sub(r"(?<=\w)\s+\.\s+(?=\w)", ".", text)
+        if found := _EMAIL_IN_TEXT.findall(text):
             return found[-1].strip(".").lower()
     return None
 
@@ -855,13 +869,26 @@ class _BaseTools:
                    first_name: str | None = None, last_name: str | None = None,
                    date_of_birth: str | None = None, clinic: str | None = None,
                    service: str | None = None, email: str | None = None) -> ToolResult:
-        try:
-            result = self._book_visit(date=date, time=time, therapist=therapist,
-                                      first_name=first_name, last_name=last_name,
-                                      date_of_birth=date_of_birth, clinic=clinic, service=service,
-                                      email=email)
-        except (ValueError, slot_booking.BookingToolError) as exc:
-            result = ToolResult(str(exc), "book", f"book_visit: {str(exc).split(':', 1)[0]}")
+        if not (email or "").strip() and not self.lead.email_on_file:
+            # The model sent no email but the patient typed one (2026-12-15 breaker: "jane . casey @
+            # gmail . com" was dropped): use it.
+            email = texted_email(self.history)
+
+        def book(email: str | None) -> ToolResult:
+            try:
+                return self._book_visit(date=date, time=time, therapist=therapist,
+                                        first_name=first_name, last_name=last_name,
+                                        date_of_birth=date_of_birth, clinic=clinic, service=service,
+                                        email=email)
+            except (ValueError, slot_booking.BookingToolError) as exc:
+                return ToolResult(str(exc), "book", f"book_visit: {str(exc).split(':', 1)[0]}")
+
+        result = book(email)
+        if result.code == "BAD_EMAIL":
+            self.failures_here["BAD_EMAIL"] = self.failures_here.get("BAD_EMAIL", 0) + 1
+            if self.failures_here["BAD_EMAIL"] + self._earlier_failures("BAD_EMAIL") >= 2:
+                # Second bad email: book now without it; the front desk gets the email later.
+                result = book(None)
         return self._stop_repeated_failure(result)
 
     def _book_visit(self, **arguments: Any) -> ToolResult:

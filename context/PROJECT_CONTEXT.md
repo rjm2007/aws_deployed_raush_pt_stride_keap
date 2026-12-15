@@ -3376,3 +3376,19 @@ Same client requirement as the voice agent (2026-12-14), for Elliot by text.
   `Reference/SMS/sms-tests-2026-12-15/`): 7 email cases x2 = 14/14; 29 earlier cases on old vs new code: 27
   identical, 2 normal model variation. Voice: E8 (a fix given with the "no"), V6 / V6b ("no ... bye" at
   "Shall I book it?" gets the callback question) for the copy agent's prompt.
+
+### 2026-12-15 — Breaker + reviewer fixes for the email step, book by text, warm try (demo)
+
+Independent reviewer and breaker (24 voice + 24 SMS chats) found, fixed here:
+- SMS: BAD_EMAIL is no longer a repeated booking failure (it handed the whole booking to the front desk); the
+  second one in a chat books at once without the email (`book_visit`). A null email from the model with an
+  email the patient typed uses the typed one (`texted_email`, which now reads "jane . casey @ gmail . com").
+- SMS: `_asked_email` counts only a real email question (`_EMAIL_ASK`), not any question mentioning email
+  ("paperwork comes by email, does that work?" skipped the question).
+- Sheet: `fill_email` only with the `lead_email_given` update (it wrote back an email staff had deleted).
+- SMS prompt 5a: the email they say to use wins over the latest; spaced emails. Voice prompt (copy agent
+  2fb3e2b1, not in the repo): "not now / busy / at work" is the busy line (no warm try, never declined);
+  "double/triple X"; "g mail / yahoo mail" = provider, country endings kept; a BAD_EMAIL email never sent
+  again; email on file + asked about it: "your paperwork will come by email as usual".
+- Tests: SMS integration leads get an email by default (+ a no-email test); new-person test gives one; voice
+  K2 check needs a yes, warm-try check wider, new K3c (busy), each bench run gets its own case copy.

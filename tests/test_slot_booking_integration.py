@@ -1571,8 +1571,11 @@ def test_an_email_given_on_the_call_is_saved_on_a_lead_without_one_and_reaches_t
     assert env.one("select email from leads where id=%s", lead)["email"] == "superstar@gmail.com"
     assert _sheet_email_jobs(env, lead) == 1
     with env.db.transaction():
-        snapshot = build_sheet_snapshot(env.db, lead)
+        snapshot = build_sheet_snapshot(env.db, lead, reasons=["lead_email_given"])
+        later = build_sheet_snapshot(env.db, lead, reasons=["call_settled"])
     assert snapshot["sheet"]["fill_email"] == "superstar@gmail.com"
+    # Only that update fills the cell: a later one never writes back an email staff deleted.
+    assert "fill_email" not in later["sheet"]
 
 
 def test_an_email_already_on_file_is_never_replaced(env):

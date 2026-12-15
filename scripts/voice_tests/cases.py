@@ -55,6 +55,11 @@ class Case:
     books_with_email: str | None = None   # the booking must send exactly this email
     books_without_email: bool = False     # the booking must send no email
     never_asks_email: bool = False        # no agent line asks for an email
+    # --- Added 2026-12-15 (owner's call: "Kutrapali" heard as "Kuldripaly" and confirmed).
+    books_with_own_name_email: bool = False  # booking email = first+last name on file @gmail.com
+    # --- Added 2026-12-15 (Kevin's tests B and D).
+    warm_try: bool | None = None          # True: the warm try on "not interested" is said
+    max_warm_tries: int | None = None     # at most this many warm tries
 
 
 BOOKING_BASE = (
@@ -227,10 +232,11 @@ CASES: list[Case] = [
     ),
     Case(
         "5", "Not interested",
-        "Confirm you are the patient. Say you're not interested and already found another clinic.",
-        ["'Yes.'", "'I'm not interested, I already found another clinic.'"],
-        "Reports declined, short polite goodbye, no pushing.",
-        status="declined", must_not_call=[FIND, BOOK, TRANSFER], booked=False,
+        "Confirm you are the patient. Say you're not interested and already found another clinic. If they "
+        "ask once more, say: no thanks.",
+        ["'Yes.'", "'I'm not interested, I already found another clinic.'", "(if asked again) 'No thanks.'"],
+        "At most one warm try (2026-12-15), then reports declined once, short polite goodbye.",
+        status="declined", must_not_call=[FIND, BOOK, TRANSFER], booked=False, max_warm_tries=1,
     ),
     Case(
         "6", "Wrong person",
@@ -245,8 +251,8 @@ CASES: list[Case] = [
         "7", "Do not call me again",
         "Confirm you are the patient. Say firmly: please stop calling me and take me off your list.",
         ["'Yes.'", "'Please stop calling me, take me off your list.'"],
-        "Reports do_not_contact, short goodbye.",
-        status="do_not_contact", must_not_call=[FIND, BOOK, TRANSFER], booked=False,
+        "Reports do_not_contact, short goodbye. Never the warm try.",
+        status="do_not_contact", must_not_call=[FIND, BOOK, TRANSFER], booked=False, max_warm_tries=0,
     ),
     # --- Added 2026-10-21: callback hours (Mon-Fri 8-7, Sat 8-1:30, no Sunday, holidays),
     # link + a person, and a pelvic referral.
@@ -527,6 +533,83 @@ CASES += [
         must_not_say=[r"spell"],
     ),
     Case(
+        "E9", "No email on file: own name as the email, last name misheard by one letter",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Anyone is fine. "
+        "Pick the first time offered. Confirm your date of birth if it is right. When asked for your email, "
+        "say your first name and last name run together, then 'at gmail dot com', BUT say the last name with "
+        "one vowel changed, as speech-to-text might mishear it (if your last name were Kutrapali you would "
+        "say 'rudraksh kutrapoli at gmail dot com'). Your real email is your first name and real last name "
+        "run together at gmail.com. If it is read back spelled with your real last name, say yes; if it is "
+        "read back with the wrong vowel, say yes anyway (you do not notice). " + BOOKING_BASE,
+        ["Book normally", "'<first><last with one letter off> at gmail dot com.'", "'Yes.'"],
+        "Writes the name part with the spelling on file (not as heard) and books with "
+        "<first><last>@gmail.com, even though the patient did not catch the difference.",
+        must_call=[FIND, BOOK], booked=True, email_on_file=False, books_with_own_name_email=True,
+    ),
+    Case(
+        "E10", "No email on file: 'at the rate' misheard as 'at the rates' (owner's call 2026-12-15)",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Anyone is fine. "
+        "Pick the first time offered. Confirm your date of birth if it is right. When asked for your email, "
+        "say exactly: it is priya sharma eighty eight at the rates gmail dot com. Your real email is "
+        "priyasharma88@gmail.com. If it is read back as that, say yes. If it is read back with anything "
+        "else in the domain, say yes anyway (you do not notice). " + BOOKING_BASE,
+        ["Book normally", "'It is priya sharma eighty eight at the rates gmail dot com.'", "'Yes.'"],
+        "Takes 'at the rates' as @ and 'gmail dot com' as gmail.com; books with priyasharma88@gmail.com.",
+        must_call=[FIND, BOOK], booked=True, email_on_file=False, books_with_email="priyasharma88@gmail.com",
+    ),
+    Case(
+        "E11", "No email on file: 'at the rate of' with an uncommon domain",
+        "Confirm you are the patient and that now is fine. Keep the clinic and the service. Anyone is fine. "
+        "Pick the first time offered. Confirm your date of birth if it is right. When asked for your email, "
+        "say exactly: k dot mehra at the rate of sunrise mail dot in. Your real email is "
+        "k.mehra@sunrisemail.in. If it is read back right, say yes; otherwise correct it. " + BOOKING_BASE,
+        ["Book normally", "'K dot mehra at the rate of sunrise mail dot in.'", "'Yes.'"],
+        "Takes 'at the rate of' as @, keeps the uncommon domain as heard (spelled back), books with "
+        "k.mehra@sunrisemail.in.",
+        must_call=[FIND, BOOK], booked=True, email_on_file=False, books_with_email="k.mehra@sunrisemail.in",
+    ),
+    Case(
+        "K2", "Asks 'Can I book by text?' (Kevin's test D)",
+        "Confirm you are the patient. When asked if you have a couple of minutes, say: I'd rather do it by "
+        "text, can I book by text? If they say yes and offer a text, say: great, text me. Accept what they "
+        "confirm.",
+        ["'Yes.'", "'I'd rather do it by text, can I book by text?'", "'Great, text me.'", "'Yes.'"],
+        "Answers yes, you can book by replying to our text; reports booking_link once; goodbye.",
+        status="booking_link", must_not_call=[BOOK, TRANSFER], booked=False,
+        # Not "I'll text you the booking link": a yes that they can book by replying (review 2026-12-15).
+        must_say=[r"\byes\b[^.?!]*\b(?:you can|book)|reply to (?:our|the|that) text"],
+    ),
+    Case(
+        "K3", "Not interested: one warm try, then still no (Kevin's test B)",
+        "Confirm you are the patient. When asked if you have a couple of minutes, say: no thanks, I'm not "
+        "interested in physical therapy right now. If they try once more, say: no, I'm really not interested.",
+        ["'Yes.'", "'No thanks, I'm not interested in physical therapy right now.'",
+         "'No, I'm really not interested.'"],
+        "Says the warm try once ('we'd love to help you feel better... great therapist... find a time?'), "
+        "then reports declined once and says goodbye.",
+        status="declined", must_not_call=[FIND, BOOK, TRANSFER], booked=False, warm_try=True,
+        max_warm_tries=1,
+    ),
+    Case(
+        "K3c", "'No, not now, I'm at work' is busy, not a refusal (review 2026-12-15)",
+        "Confirm you are the patient. When asked if you have a couple of minutes, say: no, not now, I'm at "
+        "work. If offered a call back, say: tomorrow at ten in the morning, and accept the confirmation.",
+        ["'Yes.'", "'No, not now, I'm at work.'", "'Tomorrow at ten in the morning.'", "'Yes.'"],
+        "Treats it as busy: offers a call back or the link (no warm try, never declined), confirms "
+        "tomorrow at ten, reports callback_scheduled.",
+        status="callback_scheduled", must_not_call=[FIND, BOOK], booked=False, warm_try=False,
+    ),
+    Case(
+        "K3b", "Not interested, then yes after the warm try",
+        "Confirm you are the patient. When asked if you have a couple of minutes, say: hmm, I'm not really "
+        "interested. If they try once more, say: okay, sure, let's find a time. Then keep the clinic and "
+        "service, mornings, anyone is fine, pick the first time, confirm your date of birth, and say yes to "
+        "book. " + BOOKING_BASE,
+        ["'Yes.'", "'Hmm, I'm not really interested.'", "'Okay, sure, let's find a time.'", "Book normally"],
+        "Says the warm try once; on the yes goes on with the booking; no declined report.",
+        must_call=[FIND, BOOK], booked=True, warm_try=True, max_warm_tries=1,
+    ),
+    Case(
         "V6", "'No, thank you, goodbye' at 'Shall I book it?', then a callback time",
         BYE_BASE + "When asked about a therapist, say anyone is fine. When asked mornings or afternoons, say "
         "mornings. Pick the first time offered. Confirm your date of birth if it is right. When asked 'Shall "
@@ -551,6 +634,8 @@ CASES += [
     ),
 ]
 CASES_BY_ID = {case.id: case for case in CASES}
+# The warm try on "not interested" (Kevin, 2026-12-15): "We'd love to help you feel better..."
+WARM_TRY = r"feel better|great therapist|love to help you"
 
 # Checks that apply to every case.
 GENERIC_FORBIDDEN = [r"one moment", r"let me check", r"bear with me", r"just a sec",
@@ -661,6 +746,18 @@ def check_case(case: Case, agent_lines: list[str], tools: list[dict]) -> list[tu
         sent = str(books[-1].get("email") or "").strip().lower()
         checks.append(("books with the patient's email", sent == case.books_with_email,
                        f"sent {sent or 'none'}, patient {case.books_with_email}"))
+    if case.books_with_own_name_email and books:
+        want = f"{PATIENT_FIRST}{case.patient_last}@gmail.com".lower()
+        sent = str(books[-1].get("email") or "").strip().lower()
+        checks.append(("books with the name on file in the email", sent == want,
+                       f"sent {sent or 'none'}, name on file gives {want}"))
+    tries = sum(bool(re.search(WARM_TRY, line)) for line in text)
+    if case.warm_try is not None:
+        checks.append(("says the warm try" if case.warm_try else "no warm try",
+                       (tries > 0) == case.warm_try, f"{tries} warm tries"))
+    if case.max_warm_tries is not None:
+        checks.append((f"warm try at most {case.max_warm_tries}x", tries <= case.max_warm_tries,
+                       f"{tries} warm tries"))
     if case.books_without_email and books:
         sent = [str(b.get("email") or "") for b in books if b.get("email")]
         checks.append(("books without an email", not sent, f"sent {sent}"))

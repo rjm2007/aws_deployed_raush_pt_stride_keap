@@ -27,6 +27,7 @@ records the Vapi chat cost and tokens it reports (the owner tracks test cost).
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import random
@@ -163,10 +164,14 @@ def make_last_name() -> str:
 
 
 def run_case(vapi: Vapi, base: dict, model: str, case, variables_for, cleanup) -> dict:
+    # Each run gets its own copy: runs of several models go in parallel threads, and the patient's
+    # birthday and last name are set on the case (review 2026-12-15).
+    case = copy.copy(case)
     last_name = make_last_name()
     dob = f"{random.randint(1965, 2001)}-{random.randint(1, 12):02d}-{random.randint(1, 28):02d}"
     dob_words = datetime.strptime(dob, "%Y-%m-%d").strftime("%B %-d, %Y")
     case.patient_dob = dob
+    case.patient_last = last_name
     # The Sheet's birthday: the patient's own, or a wrong one (ten days later) for the correction case.
     on_file = (datetime.strptime(dob, "%Y-%m-%d") + timedelta(days=10)).strftime("%Y-%m-%d") \
         if case.wrong_dob_on_file else dob
