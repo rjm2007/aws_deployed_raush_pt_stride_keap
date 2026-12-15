@@ -600,9 +600,19 @@ def texted_email(history: list[Turn]) -> str | None:
         # "jane . casey @ gmail . com" is jane.casey@gmail.com (2026-12-15 breaker s12).
         text = re.sub(r"\s*@\s*", "@", turn.text)
         text = re.sub(r"(?<=\w)\s+\.\s+(?=\w)", ".", text)
-        if found := _EMAIL_IN_TEXT.findall(text):
-            return found[-1].strip(".").lower()
+        found = {email.strip(".").lower() for email in _EMAIL_IN_TEXT.findall(text)}
+        # Two different emails in one text ("a@x.com or b@y.com, use the first one", 2026-12-15
+        # breaker s10): code does not guess; the model picks the one they chose.
+        return found.pop() if len(found) == 1 else None
     return None
+
+
+def texted_emails_unclear(history: list[Turn]) -> bool:
+    """The patient's latest text with an email holds two different ones (texted_email gives None)."""
+    for turn in reversed(history):
+        if turn.role == "patient" and "@" in (turn.text or ""):
+            return texted_email([turn]) is None and bool(_EMAIL_IN_TEXT.search(turn.text))
+    return False
 
 
 def email_pending(lead: LeadView, history: list[Turn]) -> bool:

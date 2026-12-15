@@ -66,6 +66,7 @@ from .sms_agent_tools import (
     clear_no,
     email_pending,
     texted_email,
+    texted_emails_unclear,
 )
 
 __all__ = [
@@ -692,8 +693,8 @@ def book_on_yes(lead: LeadView, history: list[Turn], tools: AgentTools, *, now: 
         # left to the model, which turns it into an address (prompt step 5a).
         if (email := texted_email(history)):
             arguments["email"] = email
-        elif _spoken_email_reply(history):
-            return []
+        elif _spoken_email_reply(history) or texted_emails_unclear(history):
+            return []  # the model books: it writes a spoken email, or picks the one they chose
     results = [call_tool(tools, "book_visit", arguments, trace)]
     if results[-1].code == "IN_PROGRESS":
         results.append(call_tool(tools, "book_visit", arguments, trace))

@@ -1518,3 +1518,13 @@ def test_the_card_waits_for_the_email_question_and_its_answer():
     assert answers_email_question(answered)  # the model reads it (asks once more if wrong)
     early = [Turn("patient", "mornings please, my email is casey77@outlook.com", None), *BIRTHDAY_YES]
     assert not email_pending(no_email, early)  # given before we asked: never asked again
+
+
+def test_two_emails_in_one_text_are_left_to_the_model():
+    """2026-12-15 breaker s10: "a@x.com or b@y.com, use the first one" was booked with the last one."""
+    from rpt_agent.services.sms_agent import book_on_yes
+
+    said = [Turn("elliot", "What's the best email for your new patient paperwork?", None),
+            Turn("patient", "jane@work.com or jc@gmail.com, use the first one", None), *YES_TO_CARD]
+    tools = EmailTools()
+    assert book_on_yes(lead(email_on_file=False), said, tools, now=NOW) == []
