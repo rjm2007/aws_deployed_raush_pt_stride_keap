@@ -14,7 +14,7 @@ from ..db import transaction
 from ..observability import WorkflowTrace
 from ..parsing import parse_flexible_date
 from ..security import DashboardActor, require_dashboard_auth
-from ..services import appointment_views, lead_list
+from ..services import analytics, appointment_views, lead_list
 from ..services.clinic_directory import (
     CASE_NOT_OFFERED,
     clinics_payload,
@@ -38,7 +38,6 @@ from ..services.lead_review import (
     resolution_label,
     resolve_review,
 )
-from ..services.lead_stage import STAGE_SQL
 from ..services.lead_stage import stage_of as _stage
 from ..services.lead_status import ALREADY_BOOKED_REASON
 from ..services.number_block import (
@@ -840,12 +839,7 @@ def dashboard_snapshot(actor: Actor):
         )
         for lead in leads:
             lead["booking"] = _board_booking(booked.get(str(lead["id"])))
-        # Home / Analytics tiles count every lead, not the loaded list (it stopped at 250), and per
-        # clinic so the location filter shows real totals too.
-        stage_rows = conn.execute(
-            "select " + STAGE_SQL + " as stage,coalesce(l.location,'') as location,count(*) as n "
-            "from leads l group by 1,2"
-        ).fetchall()
+        report = analytics.load_analytics(conn)
         # Every owner on any lead, for the Leads page owner filter (the loaded leads miss older ones).
         owners = [r["owner"] for r in conn.execute(
             "select distinct coalesce(nullif(trim(owner),''),'Unassigned') as owner from leads order by 1"
@@ -854,9 +848,10 @@ def dashboard_snapshot(actor: Actor):
         created_by_day = [
             {"day": r["day"].isoformat(), "location": r["location"], "count": int(r["n"])}
             for r in conn.execute(
-                "select (created_at at time zone 'America/Los_Angeles')::date as day,"
-                "coalesce(location,'') as location,count(*) as n from leads "
-                "where created_at>=now()-interval '15 days' group by 1,2 order by 1,2"
+                "select (l.created_at at time zone p.timezone)::date as day,"
+                "coalesce(nullif(trim(l.location),''),'No location') as location,count(*) as n "
+                "from leads l join practices p on p.id=l.practice_id "
+                "where l.created_at>=now()-interval '15 days' group by 1,2 order by 1,2"
             ).fetchall()
         ]
         # Next appointments: every visit still on the books from now on, ours and
@@ -888,76 +883,15 @@ def dashboard_snapshot(actor: Actor):
             "(select count(*) from integration_outbox where destination='keap' "
             "and status in ('pending','sending')) as handoff_queue,"
             "(select count(*) from outreach_events where status='unknown') as unknown_events,"
-            "(select count(*) from leads where needs_review) as review_queue,"
-            # Real counters for the analytics page. These replaced hardcoded
-            # figures, so every number shown must come from a row somewhere.
-            # Delivery must come from sms_messages: an outreach_event marked
-            # 'delivered' only means the worker handed the message to Twilio,
-            # not that the patient received it.
-            "(select count(*) from sms_messages where direction='outbound') as messages_sent,"
-            "(select count(*) from sms_messages where direction='outbound' "
-            "and delivery_status='delivered') as messages_delivered,"
-            "(select count(*) from sms_messages where direction='outbound' "
-            "and delivery_status in ('failed','undelivered')) as messages_failed,"
-            "(select count(*) from outreach_events where channel='call' and status='delivered') "
-            "as calls_completed,"
-            "(select count(*) from outreach_events where channel='call' and executed_at is not null) "
-            "as calls_attempted,"
-            "(select count(*) from outreach_events where channel='call' and outcome in "
-            "('booked','not_interested','callback','transferred')) as calls_reached,"
-            # Real provider usage. The dashboard previously showed fixed figures
-            # here, which cannot be told apart from a genuine reading.
-            "(select coalesce(sum(duration_seconds),0) from call_logs) as voice_seconds,"
-            "(select coalesce(sum(cost),0) from call_logs) as voice_cost,"
-            "(select count(*) from call_logs) as calls_logged,"
-            "(select count(*) from appointments) as stride_appointments,"
-            "(select count(*) from integration_outbox where destination='keap' "
-            "and status='delivered') as keap_handoffs"
+            "(select (now() at time zone timezone)::date from practices where id=%s) as clinic_today",
+            (actor.practice_id,),
         ).fetchone()
 
-    counts = {"new": 0, "cadence": 0, "attention": 0, "booked": 0, "closed": 0}
-    counts_by_location: dict[str, dict[str, int]] = {}
-    for row in stage_rows:
-        counts[row["stage"]] += int(row["n"])
-        by_stage = counts_by_location.setdefault(row["location"], dict.fromkeys(counts, 0))
-        by_stage[row["stage"]] += int(row["n"])
     settings = get_settings()
-    total_leads = sum(counts.values())
-
-    def _rate(part: int, whole: int) -> float | None:
-        # None, not zero: "no data yet" and "zero percent" are different answers.
-        return round(part / whole * 100, 1) if whole else None
-
-    # .get keeps the payload well-formed if a counter is ever missing, rather
-    # than failing the whole snapshot for the sake of one tile.
-    def _count(name: str) -> int:
-        return int(system.get(name) or 0)
-
-    metrics = {
-        "total_leads": total_leads,
-        "messages_sent": _count("messages_sent"),
-        "messages_delivered": _count("messages_delivered"),
-        "messages_failed": _count("messages_failed"),
-        "messages_pending": max(
-            _count("messages_sent") - _count("messages_delivered") - _count("messages_failed"), 0
-        ),
-        "messages_delivery_rate": _rate(_count("messages_delivered"), _count("messages_sent")),
-        "calls_completed": _count("calls_completed"),
-        "calls_completion_rate": _rate(_count("calls_completed"), _count("calls_attempted")),
-        "calls_reached_rate": _rate(_count("calls_reached"), _count("calls_attempted")),
-        "voice_minutes": round(_count("voice_seconds") / 60, 1),
-        "voice_seconds": _count("voice_seconds"),
-        "voice_cost": float(system.get("voice_cost") or 0),
-        "calls_logged": _count("calls_logged"),
-        "stride_appointments": _count("stride_appointments"),
-        "keap_handoffs": _count("keap_handoffs"),
-        "review_rate": _rate(_count("review_queue"), total_leads),
-        "booked_rate": _rate(counts["booked"], total_leads),
-    }
     return {
         "generated_at": datetime.now(UTC),
-        "counts": counts,
-        "counts_by_location": counts_by_location,
+        "clinic_today": system.pop("clinic_today"),
+        **report,
         "owners": owners,
         "created_by_day": created_by_day,
         "leads": leads,
@@ -970,8 +904,7 @@ def dashboard_snapshot(actor: Actor):
             {"name": "Stride", "mode": settings.mode("stride"), "status": "configured", "balance": None},
             {"name": "Keap", "mode": settings.mode("keap"), "status": "configured", "balance": None},
         ],
-        "system": system,
-        "metrics": metrics,
+        "system": {**system, **analytics.system_counters(report["metrics"])},
     }
 
 

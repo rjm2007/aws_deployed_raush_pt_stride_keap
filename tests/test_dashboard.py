@@ -154,8 +154,20 @@ class SnapshotConnection:
         del params
         if "to_regclass" in sql:
             return Result([{"imports": False, "booking": False}])
-        if "from leads l group by 1,2" in sql:
-            return Result([{"stage": "cadence", "location": "", "n": 1}])
+        if "group by rollup(office)" in sql:
+            row = {
+                "new": 0, "cadence": 1, "attention": 0, "booked": 0, "closed": 0,
+                "messages_sent": 2, "messages_delivered": 0, "messages_failed": 1,
+                "calls_completed": 0, "calls_attempted": 0, "calls_reached": 0,
+                "voice_seconds": 0, "voice_cost": 0, "calls_logged": 0,
+                "stride_appointments": 0, "keap_handoffs": 0, "review_queue": 0,
+                "leads_created_today": 1, "median_minutes_to_first_contact": None,
+                "median_days_to_booked": None,
+                "closed_by_reason": dict.fromkeys(
+                    ("no_response", "declined", "insurance", "went_elsewhere", "other"), 0
+                ),
+            }
+            return Result([dict(row, office="Dana Point"), dict(row, office=None)])
         if "distinct coalesce(nullif(trim(owner)" in sql:
             return Result([{"owner": "Unassigned"}])
         if "as day," in sql:
@@ -171,7 +183,10 @@ class SnapshotConnection:
             }])
         if "from appointments a" in sql or "from cadence_steps cs" in sql or "from message_templates mt" in sql:
             return Result([])
-        return Result([{"provider_queue": 0, "handoff_queue": 0, "unknown_events": 0, "review_queue": 0}])
+        return Result([{
+            "provider_queue": 0, "handoff_queue": 0, "unknown_events": 0,
+            "clinic_today": date(2026, 12, 22),
+        }])
 
 
 class CreateLeadConnection:
@@ -437,7 +452,12 @@ def test_dashboard_snapshot_uses_authenticated_actor(monkeypatch):
             },
         )
         assert response.status_code == 200
-        assert response.json()["counts"]["cadence"] == 1
+        body = response.json()
+        assert body["counts"]["cadence"] == 1
+        assert body["metrics_by_location"]["Dana Point"] == body["metrics"]
+        assert body["metrics"]["messages_delivery_rate"] == 0
+        assert body["metrics"]["calls_reached_rate"] is None
+        assert body["system"]["messages_sent"] == 2
     finally:
         get_settings.cache_clear()
 

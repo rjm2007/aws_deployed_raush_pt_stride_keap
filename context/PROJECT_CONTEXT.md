@@ -1,6 +1,6 @@
 # RPT Agent — Complete Project Context and Handoff
 
-Last updated: 2026-10-13 (Asia/Calcutta)
+Last updated 2026-12-22 (Asia/Kolkata)
 
 This is the durable context file for future Codex, Claude, and human development sessions. Read this file
 before changing the project. Update it whenever a material decision, schema migration, integration contract,
@@ -205,6 +205,29 @@ dashboard token. It has no client state-management or component-library dependen
 The old flat `services.py` was removed and split into the `services/` package. HTTP routes and provider
 contracts are now named by responsibility so the pre-production path is navigable without adding a framework
 or speculative layers. `providers.py` remains only as a small compatibility facade for existing callers.
+
+### Dashboard analytics (2026-12-22)
+
+`services/analytics.load_analytics(conn)` is read-only. The snapshot exposes `counts` and `metrics` for
+All Locations, plus `counts_by_location` and `metrics_by_location` keyed by trimmed lead location.
+Missing locations and unlinked outbound texts go under `No location`. All uses the same rows as the
+offices. The query groups each activity source by lead before combining them, then uses SQL ROLLUP
+to calculate the totals, rates and medians. Empty denominators and missing timing samples return null.
+The dashboard's appointment calendar continues to filter by the visit's location.
+
+- `leads_created_today` and the creation chart use `practices.timezone`. The snapshot's `clinic_today`
+  anchors the chart in that same time zone.
+- `median_minutes_to_first_contact` uses the earlier of an outbound SMS marked sent or delivered
+  (`occurred_at`) and a call marked attempted or delivered (`executed_at`). The existing SMS sent
+  counter still counts every outbound row. Review rate still counts every `needs_review` flag.
+- `median_days_to_booked` uses the first booked status history entry, falling back to a confirmed
+  appointment's confirmation or booking time, then a currently booked lead's status change time.
+  Both medians use elapsed time and omit missing or negative intervals.
+- `closed_by_reason` covers exactly the board's Closed stage. Replacement, restart, staff closure
+  and already-booked reasons go to Other. Insurance, coverage or out-of-network wording takes
+  priority over wording about going elsewhere, somewhere else or to another clinic, practice,
+  provider or therapist. Otherwise `closed_no_response` maps to No response and `declined` to
+  Declined. Remaining closures go to Other.
 
 ### Appointment calendar (2026-10-13)
 
@@ -666,7 +689,11 @@ applied, and both idempotent mock deliveries completed.
 
 ## Test and quality status
 
-Latest verified local result on 2026-10-13 on the current backend and frontend worktrees:
+On 2026-12-22 the full local backend suite had 2,738 passes and no new failures against
+the pre-change baseline. All 136 frontend tests passed, along with Ruff, ESLint and TypeScript.
+The Analytics tests used a disposable local PostgreSQL 16 cluster.
+
+Historical local result from 2026-10-13
 
 ```text
 backend: 261 passed, 109 integration tests deselected; Ruff src/tests passed
@@ -3392,3 +3419,14 @@ Independent reviewer and breaker (24 voice + 24 SMS chats) found, fixed here:
   again; email on file + asked about it: "your paperwork will come by email as usual".
 - Tests: SMS integration leads get an email by default (+ a no-email test); new-person test gives one; voice
   K2 check needs a yes, warm-try check wider, new K3c (busy), each bench run gets its own case copy.
+
+### 2026-12-22 — Dashboard Analytics by office (built and tested locally)
+
+- The dashboard snapshot now uses `services/analytics.py` to calculate all office totals in one
+  grouped query. The picker updates outreach counts, rates, voice minutes, leads created today,
+  median times to contact and booking, and closure reasons. The existing system counters remain
+  available. No schema or outreach changes.
+- Added `tests/test_analytics_integration.py`, updated the snapshot contract test in
+  `tests/test_dashboard.py` and added frontend `app/dashboard-data.test.ts`. Verified the sums
+  across offices, midnight in the practice time zone, null versus zero and the rendered Analytics
+  page with synthetic data for All Locations, Dana Point and an empty office. No deployment.
