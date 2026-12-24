@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import product
 
 import pytest
+from dashboard_people import person
 from test_stride_import_integration import (  # noqa: F401 (env is a fixture)
     APPOINTMENT_HEADER,
     PATIENT_HEADER,
@@ -19,7 +20,6 @@ from test_stride_import_integration import (  # noqa: F401 (env is a fixture)
 )
 
 from rpt_agent.routes import dashboard
-from rpt_agent.security import DashboardActor
 from rpt_agent.services.lead_stage import CLOSED_STATUSES, STAGE_SQL, stage_of
 
 pytestmark = pytest.mark.integration
@@ -33,7 +33,7 @@ EVENTS = ["none", "planned", "spent", "unversioned", "in_flight"]
 
 
 def _actor(ctx):
-    return DashboardActor("staff-1", "staff@example.test", practice_id=ctx.practice_id)
+    return person("staff-1", practice_id=ctx.practice_id)
 
 
 def _version(ctx):

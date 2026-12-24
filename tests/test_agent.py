@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
+from dashboard_people import person, signed_in
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, AIMessageChunk
 
@@ -15,6 +17,7 @@ import rpt_agent.agent.terminal as agent_terminal
 from rpt_agent.agent.terminal import append_question, handle_command, print_stream
 from rpt_agent.api import app
 from rpt_agent.config import get_settings
+from rpt_agent.services.staff_access import FULL_ACCESS
 
 
 class Result:
@@ -114,12 +117,7 @@ class AgentConnection:
 
 
 def _headers():
-    return {
-        "X-Dashboard-Token": "x" * 32,
-        "X-Dashboard-User-ID": "staff-1",
-        "X-Dashboard-User-Name": "Test%20Administrator",
-        "X-Dashboard-User-Role": "super_admin",
-    }
+    return signed_in("staff-1", "Test Administrator", "super_admin")
 
 
 @pytest.fixture(autouse=True)
@@ -139,7 +137,7 @@ def test_context_queries_only_selected_leads_and_redacts_free_text(monkeypatch):
         yield connection
 
     monkeypatch.setattr(agent_service, "transaction", fake_transaction)
-    context = agent_service.load_lead_context([str(lead_id)], phi_approved=False)
+    context = agent_service.load_lead_context([str(lead_id)], phi_approved=False, scope=FULL_ACCESS)
     assert context[0]["lead"]["id"] == str(lead_id)
     rendered = str(context)
     assert "+15555550123" not in rendered
@@ -168,7 +166,7 @@ def test_phi_gate_runs_before_patient_context_queries(monkeypatch):
 
     monkeypatch.setattr(agent_service, "transaction", fake_transaction)
     with pytest.raises(agent_service.PhiApprovalRequired):
-        agent_service.load_lead_context([str(connection.lead_id)], phi_approved=False)
+        agent_service.load_lead_context([str(connection.lead_id)], phi_approved=False, scope=FULL_ACCESS)
     assert len(connection.calls) == 1
     assert "select l.id,l.is_test" in connection.calls[0][0]
 
@@ -227,7 +225,7 @@ def test_agent_endpoint_requires_auth_and_caps_leads(monkeypatch):
     monkeypatch.setenv("DASHBOARD_API_TOKEN", "x" * 32)
     get_settings.cache_clear()
 
-    async def fake_answer(messages, lead_ids, current_path):
+    async def fake_answer(messages, lead_ids, current_path, *, scope):
         assert messages[-1]["content"] == "Hello"
         assert current_path == "terminal"
         return f"Loaded {len(lead_ids)} leads"
@@ -292,7 +290,7 @@ def test_agent_stream_endpoint_emits_sse_chunks(monkeypatch):
     monkeypatch.setenv("DASHBOARD_API_TOKEN", "x" * 32)
     get_settings.cache_clear()
 
-    def fake_stream(messages, lead_ids, current_path):
+    def fake_stream(messages, lead_ids, current_path, *, scope):
         assert messages[-1]["content"] == "Hello"
         assert lead_ids == []
         assert current_path == "terminal"
@@ -355,7 +353,7 @@ def test_agent_audit_rate_limit_is_database_backed(monkeypatch):
     monkeypatch.setattr(agent_routes, "transaction", fake_transaction)
     lead_id = str(uuid4())
     agent_routes._audit_request(
-        agent_routes.DashboardActor("staff-1", "staff@example.test"),
+        person("staff-1"),
         [lead_id],
         3,
         "trace-1",
@@ -374,7 +372,7 @@ def test_agent_audit_rate_limit_is_database_backed(monkeypatch):
     monkeypatch.setattr(agent_routes, "transaction", blocked_transaction)
     with pytest.raises(agent_routes.AgentRateLimitError):
         agent_routes._audit_request(
-            agent_routes.DashboardActor("staff-1", "staff@example.test"),
+            person("staff-1"),
             [lead_id],
             3,
             "trace-2",
@@ -388,7 +386,7 @@ async def test_missing_openai_key_fails_before_database(monkeypatch):
     monkeypatch.setattr(agent_service, "get_settings", lambda: settings)
     with pytest.raises(agent_service.AgentConfigurationError):
         await agent_service.answer_question(
-            [{"role": "user", "content": "Hello"}], [], "terminal"
+            [{"role": "user", "content": "Hello"}], [], "terminal", scope=FULL_ACCESS
         )
 
 
@@ -406,7 +404,7 @@ async def test_phi_approval_requires_a_reference_before_database(monkeypatch):
     try:
         with pytest.raises(agent_service.AgentConfigurationError):
             await agent_service.answer_question(
-                [{"role": "user", "content": "Hello"}], [str(uuid4())], "terminal"
+                [{"role": "user", "content": "Hello"}], [str(uuid4())], "terminal", scope=FULL_ACCESS
             )
     finally:
         get_settings.cache_clear()
@@ -433,7 +431,7 @@ async def test_no_leads_asks_the_model_without_patient_context(monkeypatch):
     get_settings.cache_clear()
     try:
         answer = await agent_service.answer_question(
-            [{"role": "user", "content": "What is a cadence?"}], [], "terminal"
+            [{"role": "user", "content": "What is a cadence?"}], [], "terminal", scope=FULL_ACCESS
         )
         assert answer.startswith("A cadence is")
         assert "selected-lead" not in " ".join(str(m) for m in seen["messages"]).lower()
@@ -461,6 +459,7 @@ async def test_dashboard_feature_question_does_not_load_patient_context(monkeypa
             [{"role": "user", "content": "What does Review Queue do?"}],
             [str(uuid4())],
             "terminal",
+            scope=FULL_ACCESS,
         )
         assert answer.startswith("Open Review Queue")
     finally:
@@ -473,7 +472,7 @@ async def test_real_lead_requires_phi_approval(monkeypatch):
     monkeypatch.setenv("ASSISTANT_PHI_APPROVED", "false")
     get_settings.cache_clear()
 
-    def fake_load(_, *, phi_approved):
+    def fake_load(_, *, phi_approved, scope):
         assert not phi_approved
         raise agent_service.PhiApprovalRequired()
 
@@ -485,7 +484,7 @@ async def test_real_lead_requires_phi_approval(monkeypatch):
     try:
         with pytest.raises(agent_service.PhiApprovalRequired):
             await agent_service.answer_question(
-                [{"role": "user", "content": "Hello"}], [str(uuid4())], "terminal"
+                [{"role": "user", "content": "Hello"}], [str(uuid4())], "terminal", scope=FULL_ACCESS
             )
     finally:
         get_settings.cache_clear()
@@ -528,6 +527,7 @@ async def test_model_payload_is_scoped_redacted_and_mocked(monkeypatch):
             }],
             [str(lead_id)],
             "terminal",
+            scope=FULL_ACCESS,
         )
     finally:
         get_settings.cache_clear()
@@ -623,6 +623,11 @@ def test_terminal_cancels_stream_without_traceback(monkeypatch, capsys):
         def __exit__(self, *_args):
             return False
 
+        def post(self, url, *, headers, json):
+            assert url.endswith("/session/password") and json == {"login_id": "front1"}
+            return SimpleNamespace(is_success=True,
+                                   json=lambda: {"staff_id": 7, "session_version": 3})
+
         def stream(self, _method, _url, *, headers, json):
             captured["headers"] = headers
             captured["messages"] = list(json["messages"])
@@ -639,13 +644,15 @@ def test_terminal_cancels_stream_without_traceback(monkeypatch, capsys):
     )
     get_settings.cache_clear()
     try:
-        agent_terminal.run_terminal(api_url="http://localhost:8000")
+        agent_terminal.run_terminal(api_url="http://localhost:8000", login_id="front1")
     finally:
         get_settings.cache_clear()
     output = capsys.readouterr().out
     assert "Response cancelled." in output
     assert "Goodbye." in output
     assert len(captured["headers"]["X-Trace-ID"]) == 32
+    assert (captured["headers"]["X-Dashboard-User-ID"],
+            captured["headers"]["X-Dashboard-Session-Version"]) == ("7", "3")
     assert captured["messages"] == [{"role": "user", "content": "Hello"}]
 
 

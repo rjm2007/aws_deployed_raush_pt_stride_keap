@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from dashboard_people import signed_in
 from psycopg.rows import dict_row
 
 import rpt_agent.stride_import_worker as worker
@@ -1020,8 +1021,7 @@ def test_dashboard_endpoint_returns_the_status(env, monkeypatch):
     get_settings.cache_clear()
     response = TestClient(app).get(
         "/api/v1/dashboard/stride-sync",
-        headers={"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "staff-1",
-                 "X-Dashboard-User-Name": "Test%20Staff", "X-Dashboard-User-Role": "employee"},
+        headers=signed_in("staff-1", "Test Staff", "employee"),
     )
     assert response.status_code == 200
     assert set(response.json()) >= {"overall", "headline", "alerts", "today", "recent_files", "last_7_days"}

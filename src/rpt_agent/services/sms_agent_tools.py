@@ -70,6 +70,7 @@ from .lead_status import (
 )
 from .review import FRONT_DESK_BOOKABLE_REASONS, flag_lead_for_review, record_review
 from .sms_agent_context import MEDIA_ONLY, LeadView, Turn
+from .staff_access import FULL_ACCESS, AccessScope
 
 REPORT_STATUSES = ("callback_scheduled", "booking_link", "declined", "do_not_contact",
                    "wrong_person", "case_change")
@@ -1361,9 +1362,12 @@ class SandboxTools(_BaseTools):
     def __init__(self, trace: WorkflowTrace, *, lead: LeadView, history: list[Turn],
                  practice_id: int, now_local: datetime | None, settings: Settings | None = None,
                  earlier: set[str] | None = None, earlier_failures: dict[str, int] | None = None,
-                 today: date | None = None, front_desk_phone: str = ""):
+                 today: date | None = None, front_desk_phone: str = "",
+                 scope: AccessScope = FULL_ACCESS):
         super().__init__(trace, lead=lead, history=history, settings=settings,
                          practice_id=practice_id, today=today, front_desk_phone=front_desk_phone)
+        # The tester's offices and services: other real open times are not theirs to see.
+        self.scope = scope
         self.now_local = now_local
         # What Elliot did earlier in this chat (sms_agent.EarlierInChat.done): "case_change",
         # "emergency" (within the hour), "hand_off:<reason>" when the tab sent the hand-off's reason
@@ -1400,10 +1404,17 @@ class SandboxTools(_BaseTools):
 
     def _context(self, conn, clinic: str | None,
                  service: str | None = None) -> slot_booking.BookingContext:
-        return slot_booking.sandbox_context(
+        context = slot_booking.sandbox_context(
             conn, practice_id=self.practice_id, location_name=clinic or self.lead.clinic,
             case_type_name=service or self.lead.service, referral_word=self.lead.referral_word,
             settings=self.settings, now_local=self.now_local)
+        if not self.scope.has_office(context.location["id"]):
+            raise ValueError("UNKNOWN_LOCATION: that clinic is not one of ours. Use a clinic from "
+                             "the list of our clinics.")
+        if not self.scope.has_service(context.case_type["id"]):
+            raise ValueError("UNKNOWN_SERVICE: that service is not one of ours. Use a service from "
+                             "the list of our services.")
+        return context
 
     def _find_times(self, *, when: str, specific_date: str | None = None, month: str | None = None,
                     time_of_day: str | None = None, therapist: str | None = None,

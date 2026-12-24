@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from dashboard_people import signed_in
 from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
 
@@ -114,8 +115,7 @@ def _sheet_block(db, lead_id, phone, at):
 def _post(lead_id, body, role="super_admin"):
     return TestClient(app).post(
         f"/api/v1/dashboard/leads/{lead_id}/contact-rules", json=body,
-        headers={"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "staff-1",
-                 "X-Dashboard-User-Name": "Test%20Admin", "X-Dashboard-User-Role": role})
+        headers=signed_in("staff-1", "Test Admin", role))
 
 
 def _events(db, lead_id):
@@ -292,8 +292,7 @@ def as_test_practice(db):
 
 def _admin(method, path, body=None, role="super_admin"):
     client = TestClient(app)
-    headers = {"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "staff-1",
-               "X-Dashboard-User-Name": "Test%20Admin", "X-Dashboard-User-Role": role}
+    headers = signed_in("staff-1", "Test Admin", role)
     return client.request(method, f"/api/v1/dashboard/{path}", json=body, headers=headers)
 
 

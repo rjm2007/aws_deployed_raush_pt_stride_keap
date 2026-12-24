@@ -17,6 +17,7 @@ from rpt_agent.observability import WorkflowTrace
 from rpt_agent.services import clinic_directory as cd
 from rpt_agent.services import demo_form, lead_actions, sheet_direct
 from rpt_agent.services.lead_actions import ActionExecution, LeadActionError
+from rpt_agent.services.staff_access import FULL_ACCESS
 
 D = clinic_fixture.directory()
 
@@ -222,7 +223,7 @@ def test_demo_form_options_are_names_only():
 
 
 def test_payload_has_no_hidden_fields():
-    body = cd.clinics_payload(replace(D, clinics=D.clinics[:1]))
+    body = cd.clinics_payload(replace(D, clinics=D.clinics[:1]), scope=FULL_ACCESS)
     assert set(body) == {"clinics", "services"}
     assert set(body["clinics"][0]) == {"id", "name", "is_default", "address", "phone", "timezone",
                                        "services", "therapists"}

@@ -10,6 +10,13 @@ from psycopg_pool import ConnectionPool
 from .config import get_settings
 
 
+def _configure(conn) -> None:
+    # Our queries are short and return few rows. For the office + service conditions Postgres guessed
+    # a big job and spent 2 s compiling before 0.3 s of work (2026-12-24).
+    conn.execute("set jit=off")
+    conn.commit()
+
+
 @cache
 def get_pool() -> ConnectionPool:
     settings = get_settings()
@@ -26,6 +33,7 @@ def get_pool() -> ConnectionPool:
         # Check each connection on checkout: after a database outage, connections pooled before
         # it are dead and would fail the first ticks (possibly right after a dispatch) (2026-12-01).
         check=ConnectionPool.check_connection,
+        configure=_configure,
         kwargs={"row_factory": dict_row, "connect_timeout": int(settings.db_pool_timeout_seconds)},
     )
 

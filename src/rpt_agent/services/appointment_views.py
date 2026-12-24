@@ -12,6 +12,7 @@ the board, so each place tags and words a booking the same way:
 import re
 from datetime import datetime
 
+from .staff_access import FULL_ACCESS, AccessScope, booking_office_sql, stride_visit_office_sql
 from .stride_import import CANCELLED_STATUSES, LATE_CANCEL_STATUSES, NO_SHOW_STATUSES
 
 TAG_ELLIOT, TAG_SHEET_LEAD, TAG_STRIDE_ONLY = "elliot", "sheet_lead", "stride_only"
@@ -149,9 +150,11 @@ def record(row, *, imported: bool, first_visit_types=frozenset()) -> dict:
     visit_type = row.get("type") or ("Appointment" if imported else NATIVE_VISIT_TYPE)
     practitioner_id = str(row.get("clinician_id") or "unassigned")
     practitioner_name = row.get("clinician_name") or "Unassigned practitioner"
+    # Another office's lead with a visit here: the visit shows, the way into the lead does not.
+    linked = row if row.get("lead_visible", True) else {}
     return {
         "id": f"stride:{provider_key}" if provider_key is not None else f"booking:{row['id']}",
-        "lead_id": row.get("lead_id"),
+        "lead_id": linked.get("lead_id"),
         "full_name": row.get("full_name") or "Patient name unavailable",
         "start_utc": start,
         "end_utc": end,
@@ -169,7 +172,7 @@ def record(row, *, imported: bool, first_visit_types=frozenset()) -> dict:
         # Was "Stride" / "Booking service" until 2026-10-26 (no reader); that is record_from now.
         "source": SOURCE_OF_TAG[tag],
         "record_from": "Stride" if imported else "Booking service",
-        "lead_source": row.get("lead_source"),
+        "lead_source": linked.get("lead_source"),
         "stride_appointment_id": row.get("stride_appointment_id"),
         "tag": tag,
         "approval": approval(state, imported=imported),
@@ -182,7 +185,7 @@ def record(row, *, imported: bool, first_visit_types=frozenset()) -> dict:
         "location_id": row.get("location_id"),
         "booked_by": booked_by(row, imported=imported),
         "booked_at": row.get("booked_at"),
-        "call_log_id": row.get("call_log_id"),
+        "call_log_id": linked.get("call_log_id"),
         "call_offset_seconds": int(offset) if offset is not None and offset >= 0 else None,
     }
 
@@ -205,12 +208,25 @@ _OURS = (
 )
 
 
-def load_records(conn, practice_id: int, *, lower: datetime | None = None,
+def _office_columns(scope: AccessScope, office_sql: str) -> str:
+    """The visit's clinic name, and whether the viewer may open its lead (a patient of another
+    office can still have a visit here)."""
+    return (f"(select named.name from booking_locations named where named.id={office_sql}) as office,"
+            + (scope.leads("l") if scope.limited else "true") + " as lead_visible,")
+
+
+def _lead_case(scope: AccessScope) -> str:
+    """The lead's case as a visit's label, only for whoever may open that lead."""
+    return f"case when {scope.leads('l')} then l.lead_type end" if scope.limited else "l.lead_type"
+
+
+def load_records(conn, practice_id: int, *, scope: AccessScope, lower: datetime | None = None,
                  upper: datetime | None = None, lead_ids: list | None = None,
                  limit: int = 2000, waiting_only: bool = False,
                  newest_first: bool = False) -> tuple[list[dict], bool]:
     """Every booking in [lower, upper) (open ends allowed), optionally for some leads.
 
+    scope: whose offices and services; other visits are left out in SQL, before the limit.
     Returns (records sorted by start, truncated). Stride's copy of a visit wins over
     ours once imported, because Stride is the record (cancellations included).
     waiting_only: only our visits Stride has not shown yet and still on the books.
@@ -230,9 +246,10 @@ def load_records(conn, practice_id: int, *, lower: datetime | None = None,
     )
     native = conn.execute(
         "select a.id,a.lead_id,l.full_name,l.first_name,l.last_name,a.appointment_type_id,a.start_utc,a.end_utc,a.clinician_id,"
-        "a.location_id,l.location,coalesce(ct.name,l.lead_type) as case_title,"
+        "a.location_id,l.location,coalesce(ct.name," + _lead_case(scope) + ") as case_title,"
         "l.source_system as lead_source,a.state,a.needs_staff_review,a.stride_appointment_id,"
         "coalesce(a.confirmed_at,a.booked_at,a.created_at) as booked_at," + _OURS + ","
+        + (_office_columns(scope, booking_office_sql("a", "l")) if booking else "")
         + ("coalesce(bl.timezone,p.timezone)" if booking else "p.timezone") + " as timezone "
         "from appointments a join leads l on l.id=a.lead_id "
         "join practices p on p.id=a.practice_id "
@@ -242,6 +259,7 @@ def load_records(conn, practice_id: int, *, lower: datetime | None = None,
         "where a.practice_id=%s and (%s::timestamptz is null or a.start_utc>=%s) "
         "and (%s::timestamptz is null or a.start_utc<%s) "
         "and (%s::uuid[] is null or a.lead_id=any(%s::uuid[])) and a.state<>'failed' "
+        + (f"and {scope.bookings('a', 'l')} " if scope.limited else "")
         + ("and a.state in ('booking','scheduled','unknown') and a.start_utc is not null "
            if waiting_only else "")
         + mirror_filter + ("order by a.start_utc desc,a.id desc limit %s" if newest_first
@@ -257,11 +275,12 @@ def load_records(conn, practice_id: int, *, lower: datetime | None = None,
             "sa.appointment_type_id,su.credentials as clinician_role,"
             "coalesce(l.full_name,nullif(trim(concat_ws(' ',sp.first_name,sp.last_name)),'')) "
             "as full_name,sa.start_utc,sa.end_utc,sa.clinician_id,sa.clinician_name,"
-            "sa.location_id,sa.location_name as location,coalesce(sc.title,l.lead_type) as case_title,"
+            "sa.location_id,sa.location_name as location,coalesce(sc.title," + _lead_case(scope) + ") as case_title,"
             "sa.appointment_type as type,sa.status as state,l.source_system as lead_source,"
             "sa.stride_id as stride_appointment_id,"
             "coalesce(a.confirmed_at,a.booked_at,sa.stride_created_at,sa.created_at) as booked_at,"
             + _OURS + ","
+            + (_office_columns(scope, stride_visit_office_sql("sa")) if booking else "")
             + (f"coalesce({_STRIDE_CLINIC_ZONE},abl.timezone,p.timezone)" if booking else "p.timezone")
             + " as timezone "
             "from stride_appointments sa join practices p on p.id=sa.practice_id "
@@ -280,6 +299,7 @@ def load_records(conn, practice_id: int, *, lower: datetime | None = None,
             "and (%s::timestamptz is null or sa.start_utc>=%s) "
             "and (%s::timestamptz is null or sa.start_utc<%s) "
             "and (%s::uuid[] is null or l.id=any(%s::uuid[])) "
+            + (f"and {scope.stride_visits('sa')} " if scope.limited else "")
             + ("order by sa.start_utc desc,sa.stride_id desc limit %s" if newest_first
                else "order by sa.start_utc,sa.stride_id limit %s"),
             (practice_id, *window, lead_filter, lead_filter, limit + 1),
@@ -287,7 +307,10 @@ def load_records(conn, practice_id: int, *, lower: datetime | None = None,
     names, location_names, clinics, roles = practitioner_names(conn, practice_id, tables["booking"])
     first_visits = first_visit_types(conn, practice_id, tables["booking"])
     for row in native + imported:
-        row["location"] = clinic_name(row.get("location_id"), row.get("location"), location_names, clinics)
+        # The clinic the visit is at (staff_access), so the label and who may see it agree. When that
+        # rule finds none, the Stride location id may not guess one either.
+        row["location"] = row.get("office") or clinic_name(
+            None if "office" in row else row.get("location_id"), row.get("location"), location_names, clinics)
         # Our own clinician list (credentials typed by the clinic) wins over Stride's users export.
         row["clinician_role"] = roles.get(str(row.get("clinician_id"))) or row.get("clinician_role")
     for row in native + imported:
@@ -391,7 +414,9 @@ def pick_booking(records: list[dict], now: datetime) -> dict | None:
 
 def lead_bookings(conn, practice_id: int, lead_ids: list, now: datetime) -> dict[str, dict]:
     """The booking to show for each lead, keyed by lead id (leads without one are absent)."""
-    records, _ = load_records(conn, practice_id, lead_ids=lead_ids, limit=5000)
+    # Every visit of these leads: the callers only ask for leads their viewer may open, and a
+    # patient's own booking is part of the lead wherever it is.
+    records, _ = load_records(conn, practice_id, scope=FULL_ACCESS, lead_ids=lead_ids, limit=5000)
     by_lead: dict[str, list[dict]] = {}
     for r in records:
         if r["lead_id"]:
@@ -431,18 +456,21 @@ def booking_card(conn, practice_id: int, lead_id, now: datetime) -> dict | None:
     return card
 
 
-def waiting_records(conn, practice_id: int, now: datetime, limit: int = 500) -> tuple[list[dict], bool]:
+def waiting_records(conn, practice_id: int, now: datetime, limit: int = 500, *,
+                    scope: AccessScope) -> tuple[list[dict], bool]:
     """Our visits Stride has not shown yet (waiting for approval): upcoming soonest first,
     then past ones newest first (past and still waiting: the front desk never approved it)."""
     # Two loads so a long tail of old unapproved visits can never push upcoming ones out.
-    upcoming, more_upcoming = load_records(conn, practice_id, lower=now, limit=limit, waiting_only=True)
-    past, more_past = load_records(conn, practice_id, upper=now, limit=max(limit - len(upcoming), 0),
+    upcoming, more_upcoming = load_records(conn, practice_id, scope=scope, lower=now, limit=limit,
+                                            waiting_only=True)
+    past, more_past = load_records(conn, practice_id, scope=scope, upper=now,
+                                   limit=max(limit - len(upcoming), 0),
                                    waiting_only=True, newest_first=True)
     return upcoming + past, more_upcoming or more_past
 
 
 def open_slots(conn, practice_id: int, lower: datetime, upper: datetime, timezone: str,
-               now: datetime) -> list[dict]:
+               now: datetime, *, scope: AccessScope) -> list[dict]:
     """Open slots cached from Stride's availability API (availability_slots, status open) in
     [lower, upper), from now on, per clinician, clinic (booking location: `location_id`,
     `location`) and clinic-local day. Nothing is estimated: the calendar draws these open and
@@ -461,6 +489,7 @@ def open_slots(conn, practice_id: int, lower: datetime, upper: datetime, timezon
         "from availability_slots s join clinicians c on c.id=s.clinician_id "
         "join booking_locations bl on bl.id=s.booking_location_id "
         "where s.practice_id=%s and c.is_active and s.status='open' and s.start_utc>=%s and s.start_utc<%s "
+        f"and {scope.slots('s')} "
         "order by c.display_name,c.stride_user_id,bl.name,bl.id,start_local,end_local",
         (timezone, timezone, practice_id, max(lower, now), upper),
     ).fetchall()

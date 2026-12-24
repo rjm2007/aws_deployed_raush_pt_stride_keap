@@ -787,7 +787,7 @@ def test_repeat_patient_on_same_number_takes_over_and_warns(monkeypatch):
     patient is never worked twice; staff get a warning naming the older lead."""
     older = {"id": UUID("00000000-0000-0000-0000-000000000009"), "full_name": "Emma Katko",
              "lead_type": "Knee", "status": "in_progress", "cadence_state": "active",
-             "call_opt_out": False, "sms_opt_out": True}
+             "call_opt_out": False, "sms_opt_out": True, "visible": True}
 
     class Connection:
         def __init__(self):
@@ -830,7 +830,7 @@ def test_same_number_warning_mentions_an_earlier_wrong_number():
     wrong = {"id": UUID("00000000-0000-0000-0000-000000000009"), "full_name": "Cris Test",
              "lead_type": None, "status": "invalid_phone", "cadence_state": "paused",
              "call_opt_out": False, "sms_opt_out": False,
-             "status_changed_at": dt(2026, 9, 25, 15, 0, tzinfo=UTC)}
+             "status_changed_at": dt(2026, 9, 25, 15, 0, tzinfo=UTC), "visible": True}
 
     class Connection:
         def execute(self, query, params=None):

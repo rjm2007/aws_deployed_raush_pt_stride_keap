@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from dashboard_people import signed_in
 from fastapi.testclient import TestClient
 from psycopg.types.json import Jsonb
 from test_sheet_direct_integration import (  # noqa: F401 - the shared Sheet fixture
@@ -35,8 +36,7 @@ from rpt_agent.worker import CLAIM_SQL, run_safety_checks
 
 pytestmark = pytest.mark.integration
 
-HEADERS = {"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "emma01",
-           "X-Dashboard-User-Name": "Emma", "X-Dashboard-User-Role": "employee"}
+HEADERS = signed_in("emma01", "Emma", "employee")
 
 
 @pytest.fixture

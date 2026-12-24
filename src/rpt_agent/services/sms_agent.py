@@ -68,6 +68,7 @@ from .sms_agent_tools import (
     texted_email,
     texted_emails_unclear,
 )
+from .staff_access import FULL_ACCESS, AccessScope
 
 __all__ = [
     "AgentAction", "AgentReply", "AgentTools", "LeadView", "LiveTools", "SandboxSetup",
@@ -1219,10 +1220,12 @@ def apply_earlier(lead: LeadView, state: EarlierInChat) -> LeadView:
 
 def reply_sandbox(*, setup: SandboxSetup, history: list[Turn], settings: Settings | None = None,
                   client=None, trace: WorkflowTrace | None = None,
-                  prior_actions: list[Any] | None = None) -> AgentReply:
+                  prior_actions: list[Any] | None = None,
+                  scope: AccessScope = FULL_ACCESS) -> AgentReply:
     """Test chat reply: a made-up lead, SandboxTools (reads the real slot cache, writes nothing,
     never calls Stride or Twilio). `prior_actions`: the earlier replies' actions ({kind,
-    result_code, reason?}, oldest first), so this turn knows what Elliot already did."""
+    result_code, reason?}, oldest first), so this turn knows what Elliot already did. `scope`: the
+    tester's offices and services; Elliot then searches only those."""
     settings = settings or get_settings()
     trace = trace or WorkflowTrace("sms_agent_sandbox", "api")
     lead = sandbox_lead(setup)
@@ -1249,6 +1252,10 @@ def reply_sandbox(*, setup: SandboxSetup, history: list[Turn], settings: Setting
         ).fetchone()
         booked_body = texts.template_body(conn, "booked", row["id"]) if row else None
         directory = load_directory(conn, row["id"]) if row else None
+        if directory is not None and scope.limited:
+            directory = replace(directory, clinics=tuple(
+                clinic for clinic in directory.clinics if scope.has_office(clinic.id)),
+                services=tuple(s for s in directory.services if scope.has_service(s.id)))
         hand_off_bodies = tuple(texts.template_body(conn, key, row["id"])
                                 for key in _HAND_OFF_KEYS) if row else ()
     if not row or directory is None:
@@ -1275,7 +1282,7 @@ def reply_sandbox(*, setup: SandboxSetup, history: list[Turn], settings: Setting
                          now_local=clock.astimezone(zone) if clock else None,
                          settings=settings, earlier=earlier.done,
                          earlier_failures=earlier.failures,
-                         front_desk_phone=directory.front_desk_phone(lead.clinic))
+                         front_desk_phone=directory.front_desk_phone(lead.clinic), scope=scope)
     return run_agent(lead=lead, history=history, tools=tools, now=now, front_desk_open=desk_open,
                      settings=settings, client=client, model=setup.model,
                      booking_link=row["booking_link_url"], timezone=str(calling),

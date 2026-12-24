@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 
 from .appointment_views import BOOKED_STATUSES, optional_tables, stride_status
 from .lead_stage import STAGE_SQL
+from .staff_access import FULL_ACCESS, AccessScope
 
 STAGES = ("new", "cadence", "attention", "booked", "closed")
 SHEET_SOURCE = "google_sheets"
@@ -24,11 +25,31 @@ BOARD_LIMIT = 25
 MAX_OFFSET = 10_000_000
 # A Stride visit still on the books (blank status is Stride's default, like appointment_views).
 _ON_BOOKS = ",".join(f"'{s}'" for s in sorted(BOOKED_STATUSES | {""}))
-STRIDE_BOOKED_SQL = (
-    "exists(select 1 from stride_appointments sa where sa.practice_id=sp.practice_id "
-    "and sa.patient_stride_id=sp.stride_id and sa.deleted_at is null and sa.start_utc>=now() "
-    f"and lower(trim(coalesce(sa.status,''))) in ({_ON_BOOKS}))"
-)
+
+
+def _stride_visit(scope: AccessScope, condition: str = "") -> str:
+    """The patient has a visit the viewer may see (that also meets `condition`)."""
+    return (
+        "exists(select 1 from stride_appointments sa where sa.practice_id=sp.practice_id "
+        "and sa.patient_stride_id=sp.stride_id and sa.deleted_at is null "
+        f"and {scope.stride_visits('sa')}{condition})"
+    )
+
+
+def _stride_booked(scope: AccessScope) -> str:
+    return _stride_visit(scope, " and sa.start_utc>=now() "
+                         f"and lower(trim(coalesce(sa.status,''))) in ({_ON_BOOKS})")
+
+
+def _stride_in(scope: AccessScope) -> str:
+    """A Stride patient belongs to every office and service they have a visit at; with no visit they
+    belong to no office, so only people with every office see them."""
+    if not scope.limited:
+        return "true"
+    any_visit = _stride_visit(FULL_ACCESS)
+    return f"({_stride_visit(scope)} or not {any_visit})" if scope.all_offices else _stride_visit(scope)
+
+
 _STRIDE_BASE = "sp.practice_id=%s and sp.lead_id is null and sp.deleted_at is null"
 
 
@@ -44,11 +65,11 @@ def _digits(q: str) -> str | None:
     return digits if len(digits) >= 3 else None
 
 
-def lead_where(practice_id: int, *, q: str = "", owner: str | None = None, location: str | None = None,
+def lead_where(practice_id: int, *, scope: AccessScope, q: str = "", owner: str | None = None, location: str | None = None,
                stages: list[str] | None = None, sheet_only: bool = False,
                with_stage: bool = True) -> tuple[str, list]:
     """WHERE clause over `leads l` for the list and the board."""
-    sql, params = ["l.practice_id=%s"], [practice_id]
+    sql, params = ["l.practice_id=%s", scope.leads("l")], [practice_id]
     if sheet_only:
         sql.append("l.source_system=%s")
         params.append(SHEET_SOURCE)
@@ -70,13 +91,14 @@ def lead_where(practice_id: int, *, q: str = "", owner: str | None = None, locat
     return " and ".join(sql), params
 
 
-def stride_where(practice_id: int, *, q: str = "", owner: str | None = None, location: str | None = None,
+def stride_where(practice_id: int, *, scope: AccessScope, q: str = "", owner: str | None = None, location: str | None = None,
                  stages: list[str] | None = None) -> tuple[str, list] | None:
     """WHERE clause over `stride_patients sp` (unlinked patients), or None when the filters rule
     every Stride row out: they have no owner, and their only stage is Booked."""
     if owner or (stages and "booked" not in stages):
         return None
-    sql, params = [_STRIDE_BASE], [practice_id]
+    # A visit they may see at `location` (below) already makes the patient one they may see.
+    sql, params = [_STRIDE_BASE] + ([] if location else [_stride_in(scope)]), [practice_id]
     if q.strip():
         like, digits = _like(q.strip()), _digits(q)
         sql.append("(concat_ws(' ',sp.first_name,sp.last_name) ilike %s or sp.personal_email ilike %s "
@@ -88,58 +110,65 @@ def stride_where(practice_id: int, *, q: str = "", owner: str | None = None, loc
         params += [like, like, like] + ([f"%{digits}%"] if digits else [])
     if location:
         sql.append("exists(select 1 from stride_appointments sa where sa.practice_id=sp.practice_id "
-                   "and sa.patient_stride_id=sp.stride_id and sa.deleted_at is null and sa.location_name ilike %s)")
+                   "and sa.patient_stride_id=sp.stride_id and sa.deleted_at is null and sa.location_name ilike %s "
+                   # A visit they may see: the filter must not tell them of one somewhere else.
+                   f"and {scope.stride_visits('sa')})")
         params.append(_like(location))
     if stages:
-        sql.append(STRIDE_BOOKED_SQL)
+        sql.append(_stride_booked(scope))
     return " and ".join(sql), params
 
 
-def list_page(conn, practice_id: int, *, source: str = "all", q: str = "", owner: str | None = None,
+def list_page(conn, practice_id: int, *, scope: AccessScope, source: str = "all", q: str = "", owner: str | None = None,
               location: str | None = None, stages: list[str] | None = None, offset: int = 0,
               limit: int = LIST_LIMIT) -> dict:
     """One page of keys, newest first: [("lead", uuid) | ("stride", stride_id)], plus totals."""
-    leads_sql, leads_params = lead_where(practice_id, q=q, owner=owner, location=location, stages=stages)
-    stride = stride_where(practice_id, q=q, owner=owner, location=location, stages=stages)
+    leads_sql, leads_params = lead_where(practice_id, scope=scope, q=q, owner=owner, location=location,
+                                         stages=stages)
+    stride = stride_where(practice_id, scope=scope, q=q, owner=owner, location=location, stages=stages)
     if not optional_tables(conn)["imports"]:
         stride = None
-    counts = conn.execute(
-        "select count(*) as all_leads,count(*) filter (where l.source_system=%s) as sheet "
-        "from leads l where " + leads_sql, [SHEET_SOURCE, *leads_params],
-    ).fetchone()
-    stride_total = 0
+    # The office and service conditions cost the most here (every visit of every Stride patient), so
+    # each table is filtered once and the totals and the page are read from the result.
+    ctes = ["found_leads as materialized (select l.id::text as key,l.created_at as added,"
+            "l.source_system=%s as sheet from leads l where " + leads_sql + ")"]
+    params = [SHEET_SOURCE, *leads_params]
     if stride:
-        stride_total = conn.execute(
-            "select count(*) as n from stride_patients sp where " + stride[0], stride[1]).fetchone()["n"]
-    sources = {"all": int(counts["all_leads"]) + int(stride_total), "sheet": int(counts["sheet"]),
-               "stride": int(stride_total)}
+        ctes.append("found_stride as materialized (select sp.stride_id::text as key,"
+                    "coalesce(sp.stride_created_at,sp.created_at) as added "
+                    "from stride_patients sp where " + stride[0] + ")")
+        params += stride[1]
+    parts = []
+    if source in ("all", "sheet"):
+        parts.append("select 'lead' as kind,key,added from found_leads"
+                     + (" where sheet" if source == "sheet" else ""))
+    if source in ("all", "stride") and stride:
+        parts.append("select 'stride' as kind,key,added from found_stride")
+    page = ("select kind,key,row_number() over (order by added desc nulls last,key desc) as n from (select * from ("
+            + " union all ".join(parts) + ") found order by added desc nulls last,key desc offset %s limit %s) page"
+            if parts and limit else "select null::text as kind,null::text as key,0 as n where false")
+    if parts and limit:
+        params += [offset, limit]
+    rows = conn.execute(
+        "with " + ",".join(ctes) + ",page as (" + page + ") "
+        "select 'total' as kind,null as key,null::bigint as n,(select count(*) from found_leads) as all_leads,"
+        "(select count(*) from found_leads where sheet) as sheet,"
+        + ("(select count(*) from found_stride)" if stride else "0") + " as stride "
+        "union all select kind,key,n,null,null,null from page order by n nulls first",
+        params,
+    ).fetchall()
+    totals = rows[0]
+    sources = {"all": int(totals["all_leads"]) + int(totals["stride"]), "sheet": int(totals["sheet"]),
+               "stride": int(totals["stride"])}
     # Every row with no filter or search, for "N leads · M in total".
     overall = sources["all"]
     if q.strip() or owner or location or stages:
-        overall = list_page(conn, practice_id, limit=0)["sources"]["all"]
-    parts, params = [], []
-    if source in ("all", "sheet"):
-        where, where_params = lead_where(practice_id, q=q, owner=owner, location=location, stages=stages,
-                                         sheet_only=source == "sheet")
-        parts.append("select 'lead' as kind,l.id::text as key,l.created_at as added from leads l where " + where)
-        params += where_params
-    if source in ("all", "stride") and stride:
-        parts.append("select 'stride' as kind,sp.stride_id::text as key,"
-                     "coalesce(sp.stride_created_at,sp.created_at) as added "
-                     "from stride_patients sp where " + stride[0])
-        params += stride[1]
-    keys = []
-    if parts and limit:
-        keys = conn.execute(
-            "select kind,key from (" + " union all ".join(parts) + ") page "
-            "order by added desc nulls last,key desc offset %s limit %s",
-            [*params, offset, limit],
-        ).fetchall()
-    return {"keys": [(r["kind"], r["key"]) for r in keys], "total": sources[source], "sources": sources,
+        overall = list_page(conn, practice_id, scope=scope, limit=0)["sources"]["all"]
+    return {"keys": [(r["kind"], r["key"]) for r in rows[1:]], "total": sources[source], "sources": sources,
             "overall": overall}
 
 
-def stride_rows(conn, practice_id: int, stride_ids: list[int]) -> dict[int, dict]:
+def stride_rows(conn, practice_id: int, stride_ids: list[int], *, scope: AccessScope) -> dict[int, dict]:
     """List rows for unlinked Stride patients, keyed by Stride id. View only: no next step, no owner."""
     if not stride_ids:
         return {}
@@ -148,10 +177,10 @@ def stride_rows(conn, practice_id: int, stride_ids: list[int]) -> dict[int, dict
         "coalesce(sp.preferred_phone,sp.mobile_phone,sp.home_phone,sp.work_phone) as phone,"
         "coalesce(nullif(sp.personal_email,''),nullif(sp.work_email,'')) as email,"
         "coalesce(sp.stride_created_at,sp.created_at) as created_at,"
-        + STRIDE_BOOKED_SQL + " as booked,"
-        "exists(select 1 from stride_appointments sa where sa.practice_id=sp.practice_id "
-        "and sa.patient_stride_id=sp.stride_id and sa.deleted_at is null) as has_visits "
-        "from stride_patients sp where " + _STRIDE_BASE + " and sp.stride_id=any(%s)",
+        + _stride_booked(scope) + " as booked,"
+        + _stride_visit(scope) + " as has_visits "
+        "from stride_patients sp where " + _STRIDE_BASE + " and " + _stride_in(scope)
+        + " and sp.stride_id=any(%s)",
         (practice_id, stride_ids),
     ).fetchall()
     return {r["stride_id"]: _stride_row(r) for r in rows}
@@ -170,7 +199,7 @@ def _stride_row(r) -> dict:
     }
 
 
-def stride_patient(conn, practice_id: int, stride_id: int) -> dict | None:
+def stride_patient(conn, practice_id: int, stride_id: int, *, scope: AccessScope) -> dict | None:
     """The read-only Stride patient view: who they are and their visits, newest first."""
     if not optional_tables(conn)["imports"]:
         return None
@@ -179,8 +208,9 @@ def stride_patient(conn, practice_id: int, stride_id: int) -> dict | None:
         "coalesce(sp.preferred_phone,sp.mobile_phone,sp.home_phone,sp.work_phone) as phone,"
         "coalesce(nullif(sp.personal_email,''),nullif(sp.work_email,'')) as email,"
         "coalesce(sp.stride_created_at,sp.created_at) as created_at,"
-        + STRIDE_BOOKED_SQL + " as booked,true as has_visits "
-        "from stride_patients sp where " + _STRIDE_BASE + " and sp.stride_id=%s",
+        + _stride_booked(scope) + " as booked,true as has_visits "
+        "from stride_patients sp where " + _STRIDE_BASE + " and " + _stride_in(scope)
+        + " and sp.stride_id=%s",
         (practice_id, stride_id),
     ).fetchone()
     if not row:
@@ -192,7 +222,8 @@ def stride_patient(conn, practice_id: int, stride_id: int) -> dict | None:
         "and bl.stride_location_id=sa.location_id order by bl.is_active desc,bl.id limit 1),"
         "(select p.timezone from practices p where p.id=sa.practice_id)) as timezone "
         "from stride_appointments sa where sa.practice_id=%s and sa.patient_stride_id=%s "
-        "and sa.deleted_at is null order by sa.start_utc desc nulls last limit 200",
+        "and sa.deleted_at is null and " + scope.stride_visits("sa")
+        + " order by sa.start_utc desc nulls last limit 200",
         (practice_id, stride_id),
     ).fetchall()
     patient = _stride_row(row)
@@ -212,10 +243,11 @@ def stride_patient(conn, practice_id: int, stride_id: int) -> dict | None:
     }
 
 
-def board_page(conn, practice_id: int, *, q: str = "", owner: str | None = None, location: str | None = None,
+def board_page(conn, practice_id: int, *, scope: AccessScope, q: str = "", owner: str | None = None, location: str | None = None,
                stages: list[str] | None = None, offset: int = 0, limit: int = BOARD_LIMIT) -> dict:
     """Per board column: the next `limit` lead ids (newest first) and the column's real total."""
-    where, params = lead_where(practice_id, q=q, owner=owner, location=location, with_stage=False)
+    where, params = lead_where(practice_id, scope=scope, q=q, owner=owner, location=location,
+                               with_stage=False)
     wanted = list(stages or STAGES)
     rows = conn.execute(
         "with f as (select l.id,l.created_at," + STAGE_SQL + " as stage from leads l where " + where + "), "

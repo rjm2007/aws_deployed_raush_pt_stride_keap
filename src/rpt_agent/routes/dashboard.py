@@ -14,7 +14,7 @@ from ..db import transaction
 from ..observability import WorkflowTrace
 from ..parsing import parse_flexible_date
 from ..security import DashboardActor, require_dashboard_auth
-from ..services import analytics, appointment_views, lead_list
+from ..services import analytics, appointment_views, lead_list, staff
 from ..services.clinic_directory import (
     CASE_NOT_OFFERED,
     clinics_payload,
@@ -60,6 +60,7 @@ from ..services.review import (
 )
 from ..services.sheet_direct import label_result, pt_clock
 from ..services.sheet_sync import enqueue_sheet_update
+from ..services.staff_access import can_see_lead
 from ..services.stride_sync_status import stride_sync_status
 from ..services.twilio_service import TwilioService
 from ..worker import TEXTING_HOLD_REASON, format_phone, materialize_cadence, next_due_soon
@@ -827,9 +828,10 @@ def dashboard_snapshot(actor: Actor):
             _LEAD_SELECT +
             # The newest 250 for Home / Analytics / the assistant, plus every lead waiting for review:
             # the Review queue reads this list, and an old flagged lead must not drop out of it.
-            "where l.id in (select id from leads order by created_at desc limit 250) "
-            "or l.needs_review or l.status='needs_attention' "
-            "order by l.created_at desc"
+            "where (l.id in (select newest.id from leads newest where " + actor.scope.leads("newest")
+            + " order by newest.created_at desc limit 250) "
+            "or l.needs_review or l.status='needs_attention') and " + actor.scope.leads("l")
+            + " order by l.created_at desc"
         ).fetchall()
         leads = [_lead(row) for row in rows]
         now = datetime.now(UTC)
@@ -839,10 +841,11 @@ def dashboard_snapshot(actor: Actor):
         )
         for lead in leads:
             lead["booking"] = _board_booking(booked.get(str(lead["id"])))
-        report = analytics.load_analytics(conn)
+        report = analytics.load_analytics(conn, scope=actor.scope)
         # Every owner on any lead, for the Leads page owner filter (the loaded leads miss older ones).
         owners = [r["owner"] for r in conn.execute(
-            "select distinct coalesce(nullif(trim(owner),''),'Unassigned') as owner from leads order by 1"
+            "select distinct coalesce(nullif(trim(owner),''),'Unassigned') as owner from leads "
+            "where " + actor.scope.leads("leads") + " order by 1"
         ).fetchall()]
         # Analytics "Leads created · last 14 days", per clinic day and clinic, over every lead.
         created_by_day = [
@@ -851,12 +854,14 @@ def dashboard_snapshot(actor: Actor):
                 "select (l.created_at at time zone p.timezone)::date as day,"
                 "coalesce(nullif(trim(l.location),''),'No location') as location,count(*) as n "
                 "from leads l join practices p on p.id=l.practice_id "
-                "where l.created_at>=now()-interval '15 days' group by 1,2 order by 1,2"
+                "where l.created_at>=now()-interval '15 days' and " + actor.scope.leads("l")
+                + " group by 1,2 order by 1,2"
             ).fetchall()
         ]
         # Next appointments: every visit still on the books from now on, ours and
         # Stride's (front desk bookings and Stride-only patients included).
-        upcoming, _ = appointment_views.load_records(conn, actor.practice_id, lower=now, limit=200)
+        upcoming, _ = appointment_views.load_records(
+            conn, actor.practice_id, scope=actor.scope, lower=now, limit=200)
         appointments = [
             a for a in upcoming if appointment_views.status_bucket(a["state"]) == "booked"
         ][:20]
@@ -882,15 +887,24 @@ def dashboard_snapshot(actor: Actor):
             "select (select count(*) from provider_events where processed_at is null) as provider_queue,"
             "(select count(*) from integration_outbox where destination='keap' "
             "and status in ('pending','sending')) as handoff_queue,"
-            "(select count(*) from outreach_events where status='unknown') as unknown_events,"
+            "(select count(*) from outreach_events oe where oe.status='unknown'"
+            + (" and exists(select 1 from leads l where l.id=oe.lead_id and "
+               + actor.scope.leads("l") + ")" if actor.scope.limited else "")
+            + ") as unknown_events,"
             "(select (now() at time zone timezone)::date from practices where id=%s) as clinic_today",
             (actor.practice_id,),
         ).fetchone()
+        if actor.scope.limited:
+            # Queues over everything together: not theirs to see, and nothing in them can be told apart.
+            system = {**system, "provider_queue": None, "handoff_queue": None}
+        # With every refresh, so an open page follows a change of role or offices by itself.
+        viewer = staff.viewer(conn, actor)
 
     settings = get_settings()
     return {
         "generated_at": datetime.now(UTC),
         "clinic_today": system.pop("clinic_today"),
+        "viewer": viewer,
         **report,
         "owners": owners,
         "created_by_day": created_by_day,
@@ -949,12 +963,13 @@ def dashboard_lead_list(
     """The Leads list: one batch (newest first) of leads and unlinked Stride patients matching the
     filters, the real total and the count per source (lead_list.list_page)."""
     with transaction() as conn:
-        page = lead_list.list_page(conn, actor.practice_id, source=source, q=q or "", owner=owner or None,
+        page = lead_list.list_page(conn, actor.practice_id, scope=actor.scope, source=source, q=q or "", owner=owner or None,
                                    location=location or None, stages=stage, offset=offset, limit=limit)
         lead_ids = [key for kind, key in page["keys"] if kind == "lead"]
         leads = _lead_rows(conn, actor.practice_id, lead_ids, datetime.now(UTC))
         stride = lead_list.stride_rows(
-            conn, actor.practice_id, [int(key) for kind, key in page["keys"] if kind == "stride"])
+            conn, actor.practice_id, [int(key) for kind, key in page["keys"] if kind == "stride"],
+            scope=actor.scope)
     rows = [leads.get(key) if kind == "lead" else stride.get(int(key)) for kind, key in page["keys"]]
     return {"rows": [row for row in rows if row], "total": page["total"], "sources": page["sources"],
             "overall": page["overall"], "offset": offset, "limit": limit}
@@ -973,7 +988,7 @@ def dashboard_lead_board(
     """Board columns (leads only, no Stride patients): the next cards per column and each column's
     real total. Without `stage` every column's first page; with it, more cards for those columns."""
     with transaction() as conn:
-        columns = lead_list.board_page(conn, actor.practice_id, q=q or "", owner=owner or None,
+        columns = lead_list.board_page(conn, actor.practice_id, scope=actor.scope, q=q or "", owner=owner or None,
                                        location=location or None, stages=stage, offset=offset, limit=limit)
         leads = _lead_rows(conn, actor.practice_id,
                            [i for column in columns.values() for i in column["ids"]], datetime.now(UTC))
@@ -988,7 +1003,7 @@ def dashboard_lead_board(
 def dashboard_stride_patient(stride_id: int, actor: Actor):
     """Read-only view of a Stride patient with no lead: details and visits."""
     with transaction() as conn:
-        found = lead_list.stride_patient(conn, actor.practice_id, stride_id)
+        found = lead_list.stride_patient(conn, actor.practice_id, stride_id, scope=actor.scope)
     if not found:
         raise HTTPException(status_code=404, detail="Stride patient not found")
     return found
@@ -996,14 +1011,14 @@ def dashboard_stride_patient(stride_id: int, actor: Actor):
 
 @router.get("/clinics")
 def dashboard_clinics(actor: Actor):
-    """The clinic directory from the database: every active clinic with its address, phone, time
+    """The clinic directory from the database: every active clinic the viewer may see, with its address, phone, time
     zone, the services it offers and who does what there, plus every active service."""
     with transaction() as conn:
         conn.execute("set transaction read only")
         practice = conn.execute("select id from practices where slug='rausch-pt'").fetchone()
         if not practice:
             raise HTTPException(status_code=503, detail="practice is not configured")
-        return clinics_payload(load_directory(conn, practice["id"]))
+        return clinics_payload(load_directory(conn, practice["id"]), scope=actor.scope)
 
 
 @router.post("/leads", status_code=201)
@@ -1031,6 +1046,8 @@ def create_dashboard_lead(payload: LeadCreate, actor: Actor):
             "and external_referral_id=%s",
             (practice["id"], payload.idempotency_key),
         ).fetchone()
+        if existing and not can_see_lead(conn, actor.scope, existing["id"]):
+            raise HTTPException(status_code=409, detail="this request was already used")
         warning = None
         if existing:
             lead_id = existing["id"]
@@ -1039,8 +1056,11 @@ def create_dashboard_lead(payload: LeadCreate, actor: Actor):
             # service that clinic does not offer is refused before anything is written.
             directory = load_directory(conn, practice["id"])
             clinic = directory.clinic(payload.location)
-            if not clinic:
-                raise HTTPException(status_code=422, detail="location is not one of our clinics")
+            if not clinic or not actor.scope.has_office(clinic.id):
+                raise HTTPException(status_code=422, detail="location is not one of our clinics"
+                                    if actor.all_offices else "location is not one of your offices")
+            if not actor.scope.has_case(directory.access_services(payload.lead_type)):
+                raise HTTPException(status_code=422, detail="this case is not one of your services")
             refused = directory.not_offered(clinic.name, payload.lead_type)
             if refused:
                 raise HTTPException(status_code=422, detail={"code": CASE_NOT_OFFERED,
@@ -1088,7 +1108,8 @@ def create_dashboard_lead(payload: LeadCreate, actor: Actor):
             # Repeat patients reuse their number for a new referral; this one
             # takes over and any other lead still in outreach on it stops.
             warning = hand_over_number(
-                conn, practice_id=practice["id"], phone=phone, lead_id=str(lead_id)
+                conn, practice_id=practice["id"], phone=phone, lead_id=str(lead_id),
+                scope=actor.scope,
             )
             _audit(
                 conn,
@@ -1132,14 +1153,14 @@ def create_dashboard_lead(payload: LeadCreate, actor: Actor):
 
 @router.get("/leads/{lead_id}")
 def dashboard_lead(lead_id: UUID, actor: Actor):
-    del actor
     with transaction() as conn:
         row = conn.execute(
             "select id,practice_id,full_name,first_name,last_name,phone_e164,email,date_of_birth,"
             "source_system,status,status_reason,cadence_state,call_opt_out,sms_opt_out,needs_review,"
             "review_reason,review_flagged_at,created_at,updated_at,last_contacted_at,callback_requested_at,"
             "referred_by,lead_type,location,owner,owner_user_id,is_test,timezone,sms_disabled,"
-            "sms_disabled_at,sms_disabled_reason from leads where id=%s",
+            "sms_disabled_at,sms_disabled_reason from leads where id=%s and "
+            + actor.scope.leads("leads"),
             (lead_id,),
         ).fetchone()
         if not row:
@@ -1321,7 +1342,7 @@ def update_lead_cadence(lead_id: UUID, payload: CadenceAction, actor: Actor):
     with transaction() as conn:
         lead = conn.execute(
             "select id,practice_id,status,cadence_state,needs_review,status_reason from leads "
-            "where id=%s for update",
+            "where id=%s and " + actor.scope.leads("leads") + " for update",
             (lead_id,),
         ).fetchone()
         if not lead:
@@ -1432,7 +1453,8 @@ def set_contact_rules(lead_id: UUID, payload: ContactRules, actor: Actor):
     with transaction() as conn:
         lead = conn.execute(
             "select id,practice_id,phone_e164,status,status_changed_at,cadence_state,"
-            "call_opt_out,sms_opt_out from leads where id=%s for update",
+            "call_opt_out,sms_opt_out from leads where id=%s and " + actor.scope.leads("leads")
+            + " for update",
             (lead_id,),
         ).fetchone()
         if not lead:
@@ -1572,7 +1594,8 @@ def move_lead_stage(lead_id: UUID, payload: StageMove, actor: Actor):
     with transaction() as conn:
         lead = conn.execute(
             "select id,practice_id,status,cadence_state,needs_review,call_opt_out,sms_opt_out,"
-            "location,lead_type from leads where id=%s for update",
+            "location,lead_type from leads where id=%s and " + actor.scope.leads("leads")
+            + " for update",
             (lead_id,),
         ).fetchone()
         if not lead:
@@ -1738,6 +1761,8 @@ def update_outreach_event(
     if payload.scheduled_for.tzinfo is None or payload.scheduled_for <= datetime.now(UTC):
         raise HTTPException(status_code=422, detail="scheduled_for must be a future timezone-aware value")
     with transaction() as conn:
+        if not can_see_lead(conn, actor.scope, lead_id, lock=True):
+            raise HTTPException(status_code=409, detail="only this lead's planned events can be edited")
         event = conn.execute(
             "select oe.id,l.practice_id from outreach_events oe join leads l on l.id=oe.lead_id "
             "where oe.id=%s and oe.lead_id=%s and oe.status='planned' for update",
@@ -1780,12 +1805,11 @@ def unblock_blocked_number(payload: UnblockNumber, actor: Actor):
 @router.get("/review/{lead_id}")
 def review_options(lead_id: UUID, actor: Actor):
     """The open review and, per choice, what will happen and the next step (confirm pop-up)."""
-    del actor
     with transaction() as conn:
         lead = conn.execute(
             "select id,practice_id,full_name,phone_e164,status,status_reason,cadence_state,"
             "needs_review,review_reason,review_flagged_at,call_opt_out,sms_opt_out,sms_disabled,"
-            "is_test from leads where id=%s",
+            "is_test from leads where id=%s and " + actor.scope.leads("leads"),
             (lead_id,),
         ).fetchone()
         if not lead:
@@ -1802,10 +1826,12 @@ def resolve_review_route(lead_id: UUID, payload: ReviewAction, actor: Actor):
         raise HTTPException(status_code=422, detail="choose what happens next for this lead")
     staff_name = actor.display_name or actor.employee_id or actor.user_id
     with transaction() as conn:
+        if not can_see_lead(conn, actor.scope, lead_id, lock=True):
+            raise HTTPException(status_code=404, detail="lead not found")
         try:
             result = resolve_review(
                 conn, str(lead_id), choice, note=payload.note, actor_id=actor.user_id,
-                actor_name=staff_name,
+                actor_name=staff_name, scope=actor.scope,
             )
         except ReviewError as error:
             raise HTTPException(status_code=error.status_code, detail=error.detail) from error
@@ -2329,7 +2355,8 @@ def send_manual_sms(
     trace = WorkflowTrace("dashboard_manual_sms", "api", request.headers.get("x-trace-id", ""))
     with transaction() as conn:
         lead = conn.execute(
-            "select id,practice_id,phone_e164,status,sms_opt_out from leads where id=%s for update",
+            "select id,practice_id,phone_e164,status,sms_opt_out from leads where id=%s and "
+            + actor.scope.leads("leads") + " for update",
             (lead_id,),
         ).fetchone()
         if not lead:
@@ -2351,9 +2378,12 @@ def send_manual_sms(
         ).fetchone()
         if not inserted:
             existing = conn.execute(
-                "select status,provider_ref from dashboard_sms_requests where idempotency_key=%s",
-                (payload.idempotency_key,),
+                "select status,provider_ref from dashboard_sms_requests where idempotency_key=%s "
+                "and lead_id=%s",
+                (payload.idempotency_key, lead_id),
             ).fetchone()
+            if not existing:
+                raise HTTPException(status_code=409, detail="this request was already used")
             return {"status": existing["status"], "provider_ref": existing["provider_ref"], "duplicate": True}
         request_id = inserted["id"]
 

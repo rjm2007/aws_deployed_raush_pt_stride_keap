@@ -6,12 +6,14 @@ import hmac
 import re
 import time
 from dataclasses import dataclass
-from urllib.parse import unquote
 
 from fastapi import HTTPException, Request
 from fastapi.security import APIKeyHeader
 
+from .access_rules import ACCESS_RULES, ADMIN, EVERYTHING, OFFICES, SIGNED_IN
 from .config import Settings, get_settings
+from .db import transaction
+from .services.staff_access import AccessScope
 
 # Documentation only: makes Swagger's Authorize button send the header that
 # require_vapi_auth() checks. auto_error=False so it never enforces on its own.
@@ -30,8 +32,19 @@ class DashboardActor:
     email: str
     employee_id: str = ""
     display_name: str = ""
-    role: str = "super_admin"
+    role: str = "employee"
     practice_id: int = 1
+    staff_id: int | None = None
+    # The clinics (booking_locations ids) they may see; the defaults see nothing.
+    all_offices: bool = False
+    office_ids: tuple[int, ...] = ()
+    # The services (case_types ids) they work on.
+    all_services: bool = False
+    service_ids: tuple[int, ...] = ()
+
+    @property
+    def scope(self) -> AccessScope:
+        return AccessScope(self.all_offices, self.office_ids, self.all_services, self.service_ids)
 
 
 def timestamped_hmac(secret: str, timestamp: str, body: bytes) -> str:
@@ -106,31 +119,75 @@ def n8n_sheet_headers(
     }
 
 
-def require_dashboard_auth(request: Request) -> DashboardActor:
-    settings = get_settings()
-    expected = settings.dashboard_api_token
+def require_dashboard_service(request: Request) -> None:
+    """The dashboard's own server (service token): the only caller of any dashboard route."""
+    expected = get_settings().dashboard_api_token
     supplied = request.headers.get("x-dashboard-token", "")
     if not expected:
         raise HTTPException(status_code=503, detail="dashboard API is not configured")
     if not supplied or not hmac.compare_digest(supplied, expected):
         raise HTTPException(status_code=401, detail="invalid dashboard credentials")
-    user_id = request.headers.get("x-dashboard-user-id", "").strip().lower()
-    display_name = unquote(request.headers.get("x-dashboard-user-name", "")).strip()
-    role = request.headers.get("x-dashboard-user-role", "").strip()
-    if (
-        not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,31}", user_id)
-        or not display_name
-        or len(display_name) > 120
-        or role not in {"super_admin", "employee"}
-    ):
-        raise HTTPException(status_code=401, detail="authenticated dashboard user is required")
+
+
+STAFF_SQL = (
+    "select s.id,s.practice_id,s.login_id,s.display_name,s.role,s.all_offices,s.all_services,"
+    "array(select o.booking_location_id from staff_user_offices o where o.staff_user_id=s.id "
+    "order by 1) as office_ids,"
+    "array(select v.case_type_id from staff_user_services v where v.staff_user_id=s.id "
+    "order by 1) as service_ids from staff_users s "
+    "where s.id=%s and s.is_active and s.session_version=%s"
+)
+
+
+def load_staff_actor(staff_id: int, session_version: int) -> DashboardActor | None:
+    """The signed-in person as the database has them now, or None when they may not come in."""
+    with transaction() as conn:
+        row = conn.execute(STAFF_SQL, (staff_id, session_version)).fetchone()
+    if not row:
+        return None
+    # The audit log keeps this ID (its actor_email column too), never the person's address.
+    # A login_id from before staff logins stays the person's ID on their leads and in the audit log.
+    user_id = row["login_id"] or f"staff-{row['id']}"
     return DashboardActor(
-        user_id=user_id,
-        email=user_id,
-        employee_id=user_id,
-        display_name=display_name,
-        role=role,
+        user_id=user_id, email=user_id, employee_id=user_id,
+        display_name=row["display_name"], role=row["role"], practice_id=row["practice_id"],
+        staff_id=row["id"], all_offices=row["all_offices"], office_ids=tuple(row["office_ids"]),
+        all_services=row["all_services"], service_ids=tuple(row["service_ids"]),
     )
+
+
+def _header_number(request: Request, name: str) -> int | None:
+    value = request.headers.get(name, "")
+    return int(value) if re.fullmatch(r"[1-9][0-9]{0,17}", value) else None
+
+
+def require_dashboard_auth(request: Request) -> DashboardActor:
+    """The signed-in person, read from staff_users on every request (2026-12-24).
+
+    The dashboard server only says who signed in (staff id + session version, from its signed
+    cookie). Name, role and offices come from the database, never from a header, so a role change,
+    an office change or a deactivation counts on the very next request.
+    """
+    require_dashboard_service(request)
+    staff_id = _header_number(request, "x-dashboard-user-id")
+    session_version = _header_number(request, "x-dashboard-session-version")
+    actor = load_staff_actor(staff_id, session_version) if staff_id and session_version else None
+    if not actor:
+        raise HTTPException(status_code=401, detail="authenticated dashboard user is required")
+    _check_access_rule(request, actor)
+    return actor
+
+
+def _check_access_rule(request: Request, actor: DashboardActor) -> None:
+    route = request.scope.get("route")
+    rule = ACCESS_RULES.get((request.method, getattr(route, "path", "")))
+    if rule not in {SIGNED_IN, OFFICES, EVERYTHING, ADMIN}:
+        # A route nobody wrote a rule for is closed, not open (access_rules.py).
+        raise HTTPException(status_code=403, detail="this page has no access rule")
+    if rule == ADMIN and actor.role != "super_admin":
+        raise HTTPException(status_code=403, detail="super admin access is required")
+    if rule == EVERYTHING and actor.scope.limited:
+        raise HTTPException(status_code=403, detail="access to all offices and services is required")
 
 
 async def require_vapi_auth(request: Request) -> None:

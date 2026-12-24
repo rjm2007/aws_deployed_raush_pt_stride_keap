@@ -4,13 +4,14 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from dashboard_people import person
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from rpt_agent.api import app
 from rpt_agent.config import get_settings
 from rpt_agent.routes import dashboard_calendar as calendar
-from rpt_agent.security import DashboardActor, require_dashboard_auth
+from rpt_agent.security import require_dashboard_auth
 
 
 def test_calendar_window_includes_the_whole_dst_transition_day():
@@ -96,7 +97,7 @@ def test_calendar_deduplicates_bookings_and_keeps_sheet_link_and_stride_cancella
         yield conn
 
     monkeypatch.setattr(calendar, "transaction", transaction)
-    result = calendar.appointment_calendar(DashboardActor("review", "review@example.test", practice_id=7),
+    result = calendar.appointment_calendar(person("review", practice_id=7),
                                            date(2026, 10, 13), date(2026, 10, 13))
     assert len(result["appointments"]) == 1
     record = result["appointments"][0]
@@ -129,7 +130,7 @@ def test_calendar_days_and_slots_are_clinic_time_not_the_stride_zone(monkeypatch
         yield conn
 
     monkeypatch.setattr(calendar, "transaction", transaction)
-    result = calendar.appointment_calendar(DashboardActor("review", "review@example.test", practice_id=7),
+    result = calendar.appointment_calendar(person("review", practice_id=7),
                                            date(2026, 11, 2), date(2026, 11, 2))
     assert result["timezone"] == "America/Los_Angeles"
     # Nov 2 in California: 08:00 UTC to 08:00 UTC, so 01:00 Eastern on Nov 3 (06:00 UTC) is in it.
@@ -158,7 +159,7 @@ def test_visits_and_open_slots_carry_their_clinics_own_zone(monkeypatch):
         yield conn
 
     monkeypatch.setattr(calendar, "transaction", transaction)
-    result = calendar.appointment_calendar(DashboardActor("review", "review@example.test", practice_id=7),
+    result = calendar.appointment_calendar(person("review", practice_id=7),
                                            date(2026, 10, 13), date(2026, 10, 13))
     assert result["timezone"] == "America/Los_Angeles"  # the calendar's own (today, the now line)
     assert result["appointments"][0]["timezone"] == "America/New_York"
@@ -184,7 +185,7 @@ def test_calendar_routes_require_staff_authentication(monkeypatch):
 
 
 def test_invalid_booking_shape_is_rejected_before_provider_work():
-    app.dependency_overrides[require_dashboard_auth] = lambda: DashboardActor("test", "test@example.test")
+    app.dependency_overrides[require_dashboard_auth] = lambda: person("test")
     try:
         with TestClient(app) as client:
             result = client.post("/api/v1/dashboard/appointments", json={"lead_id": str(uuid4()),
@@ -202,7 +203,7 @@ def test_booking_refuses_a_lead_from_another_practice():
             return Result([])
 
     with pytest.raises(HTTPException) as exc:
-        calendar._staff_lead(Connection(), DashboardActor("test", "test@example.test", practice_id=7), uuid4())
+        calendar._staff_lead(Connection(), person("test", practice_id=7), uuid4())
     assert exc.value.status_code == 404
 
 
@@ -243,7 +244,7 @@ def test_staff_booking_reuses_the_booking_engine_and_handles_uncertain_results(m
     monkeypatch.setattr(calendar, "transaction", transaction)
     monkeypatch.setattr(calendar, "_audit", lambda *args: None)
     monkeypatch.setattr(calendar.slot_booking, "book_slot", book_slot)
-    actor = DashboardActor("test", "test@example.test", practice_id=7)
+    actor = person("test", practice_id=7)
     payload = calendar.CalendarBooking(lead_id=lead_id, slot_id=42)
     if status == 201:
         saved = calendar.create_calendar_appointment(payload, actor)
@@ -269,7 +270,7 @@ def test_slot_search_filters_the_practitioner_before_deduplicating_times(monkeyp
     context = SimpleNamespace(
         booking_enabled=True, clinicians=[{"id": 1, "stride_user_id": 10},
                                           {"id": 2, "stride_user_id": 20}],
-        location={"name": "Synthetic Clinic"}, case_type={"name": "Knee", "duration_minutes": 60},
+        location={"name": "Synthetic Clinic"}, case_type={"id": 1, "name": "Knee", "duration_minutes": 60},
         timezone="America/Los_Angeles",
     )
 
@@ -282,7 +283,7 @@ def test_slot_search_filters_the_practitioner_before_deduplicating_times(monkeyp
     monkeypatch.setattr(calendar.slot_booking, "load_context", lambda *args: context)
     monkeypatch.setattr(calendar.slot_booking, "search_slots", search)
     monkeypatch.setattr(calendar.slot_booking, "cache_is_fresh", lambda *args: True)
-    calendar.appointment_slots(DashboardActor("test", "test@example.test"), uuid4(),
+    calendar.appointment_slots(person("test"), uuid4(),
                                date(2026, 10, 13), days=7, practitioner_id=20)
     assert captured["clinician_ids"] == [2]
 
@@ -306,7 +307,7 @@ def test_staff_booking_restrictions_stop_before_any_provider_call(monkeypatch, r
     monkeypatch.setattr(calendar.slot_booking, "book_slot", forbidden)
     with pytest.raises(HTTPException) as exc:
         calendar.create_calendar_appointment(calendar.CalendarBooking(lead_id=uuid4(), slot_id=1),
-                                             DashboardActor("test", "test@example.test"))
+                                             person("test"))
     assert exc.value.status_code == 409
 
 
@@ -337,7 +338,7 @@ def test_staff_can_book_a_patient_who_opted_out_but_phoned_in(monkeypatch, statu
     monkeypatch.setattr(calendar, "_audit", lambda *args: None)
     monkeypatch.setattr(calendar.slot_booking, "book_slot", lambda trace, **kw: called.append(kw) or "BOOKED: ok")
     saved = calendar.create_calendar_appointment(calendar.CalendarBooking(lead_id=lead_id, slot_id=3),
-                                                 DashboardActor("test", "test@example.test"))
+                                                 person("test"))
     assert called and saved["id"] == "booking:7"
 
 
@@ -374,7 +375,7 @@ def _booking_harness(monkeypatch, engine_reply=None, engine_error=None):
                         audits.append((action, meta)))
     monkeypatch.setattr(calendar.slot_booking, "book_slot", book_slot)
     payload = calendar.CalendarBooking(lead_id=lead_id, slot_id=5)
-    return payload, DashboardActor("test", "test@example.test", practice_id=7), audits
+    return payload, person("test", practice_id=7), audits
 
 
 @pytest.mark.parametrize("reply,words", [

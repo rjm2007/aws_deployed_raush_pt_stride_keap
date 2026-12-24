@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 import psycopg
 import pytest
+from dashboard_people import signed_in
 from fake_keap import FakeKeap
 from psycopg.rows import dict_row
 
@@ -598,8 +599,7 @@ def test_oauth_start_is_for_super_admins_only(env, monkeypatch):
     http = TestClient(app)
 
     def headers(role):
-        return {"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "tester1",
-                "X-Dashboard-User-Name": "Test", "X-Dashboard-User-Role": role}
+        return signed_in("tester1", "Test", role)
 
     assert http.get("/api/v1/keap/oauth/start", headers=headers("employee")).status_code == 403
     ok = http.get("/api/v1/keap/oauth/start", headers=headers("super_admin"))

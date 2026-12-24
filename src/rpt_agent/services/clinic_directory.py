@@ -24,6 +24,16 @@ from datetime import time as clock_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .staff_access import (
+    FEMALE_SQL_PATTERN,
+    MALE_SQL_PATTERN,
+    PELVIC_SQL_PATTERN,
+    SEPARATORS_SQL_PATTERN,
+    SPACES_PATTERN,
+    VAGUE_WORDS,
+    AccessScope,
+)
+
 # The refusal code for a clinic + service the clinic does not offer: Sheet Start / Restart, dashboard
 # lead, demo form lead (with describe_not_offered's sentence).
 CASE_NOT_OFFERED = "case_not_offered_at_location"
@@ -57,6 +67,7 @@ select
                    '[]'::json) from pairs) as pairs
 """
 
+__all__ = ["FEMALE_SQL_PATTERN", "MALE_SQL_PATTERN", "PELVIC_SQL_PATTERN"]  # re-exported
 DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 # One front desk clock value, "HH:MM" 24-hour (migration 060 checks the same pattern).
 CLOCK_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
@@ -73,9 +84,6 @@ log = logging.getLogger(__name__)
 PELVIC_PATTERN = re.compile(r"\bpelvic", re.IGNORECASE)
 FEMALE_PATTERN = re.compile(r"\b(female|woman|women|womens|lady|ladies)\b", re.IGNORECASE)
 MALE_PATTERN = re.compile(r"\b(male|man|men|mens)\b", re.IGNORECASE)
-PELVIC_SQL_PATTERN = r"\mpelvic"
-FEMALE_SQL_PATTERN = r"\m(female|woman|women|womens|lady|ladies)\M"
-MALE_SQL_PATTERN = r"\m(male|man|men|mens)\M"
 
 
 def is_pelvic(text: str | None) -> bool:
@@ -159,6 +167,14 @@ class Clinic:
         if service is None:
             return self.therapists
         return tuple(t for t in self.therapists if service.name in t.services)
+
+
+_SEPARATORS = re.compile(SEPARATORS_SQL_PATTERN.replace(r"\m", r"\b").replace(r"\M", r"\b"))
+
+
+def _spaced(value: str | None) -> str:
+    """Lower case, one plain space between words, none around them (staff_access._spaced)."""
+    return re.sub(SPACES_PATTERN, " ", str(value or "").lower()).strip(" ")
 
 
 def _letters(value: str | None) -> str:
@@ -252,10 +268,10 @@ class Directory:
     def clinic(self, name: str | None) -> Clinic | None:
         """The clinic a lead names: exact (any case), else the one clinic whose name is in the words
         ("dana point office"); None when unknown or empty."""
-        wanted = str(name or "").strip().lower()
+        wanted = _spaced(name)
         if not wanted:
             return None
-        exact = next((c for c in self.clinics if c.name.strip().lower() == wanted), None)
+        exact = next((c for c in self.clinics if _spaced(c.name) == wanted), None)
         if exact:
             return exact
         words = f" {_letters(wanted)} "
@@ -306,6 +322,35 @@ class Directory:
             partial = [s for s in self.services if s.name in fits]
         partial.sort(key=lambda s: s.name.lower())
         return partial if len(partial) > 1 else []
+
+    def access_services(self, text: str | None) -> list[int]:
+        """The ids of the services a case really names, none when it is empty or unclear: who may see
+        the lead (staff_access.py, whose SQL must say the same). Booking uses `service` instead."""
+        wanted = _spaced(text)
+        if not wanted:
+            return []
+        pelvic = [s.id for s in self.services if any(map(is_pelvic, (s.name, *s.aliases)))]
+        gender = gender_of(wanted)
+        exact = [s.id for s in self.services if wanted in map(_spaced, (s.name, *s.aliases))]
+        if exact:
+            return sorted(pelvic if is_pelvic(wanted) and gender is None else exact)
+        found, rest = set(), wanted
+        if is_pelvic(wanted):
+            found = {s.id for s in self.services if s.id in pelvic
+                     and (gender is None or gender_of(s.name) in (None, gender))}
+            # "PT and pelvic floor" also names PT; "pelvic PT" does not.
+            rest = " ".join(part for part in _SEPARATORS.split(str(text).lower()) if not is_pelvic(part))
+        words = _letters(rest)
+        contained = {s.id for s in self.services
+                     if any(name and f" {name} " in f" {words} " for name in map(_letters, (s.name, *s.aliases)))}
+        if contained:
+            return sorted(found | contained)
+        if any(len(word) >= 4 and not any(vague.startswith(word) for vague in VAGUE_WORDS)
+               for word in words.split()):
+            shortened = [s.id for s in self.services if f" {words}" in f" {_letters(s.name)}"]
+            if len(shortened) == 1:
+                found.update(shortened)
+        return sorted(found)
 
     def service_by_id(self, service_id: int) -> Service | None:
         return next((s for s in self.services if s.id == service_id), None)
@@ -385,18 +430,19 @@ class Directory:
         }
 
 
-def clinics_payload(directory: Directory) -> dict[str, Any]:
-    """GET /api/v1/dashboard/clinics."""
+def clinics_payload(directory: Directory, *, scope: AccessScope) -> dict[str, Any]:
+    """GET /api/v1/dashboard/clinics: the clinics and services the viewer may see."""
+    mine = {s.name for s in directory.services if scope.has_service(s.id)}
     return {
         "clinics": [{
             "id": c.id, "name": c.name, "is_default": c.is_default, "address": c.address,
             "phone": c.phone, "timezone": c.timezone,
-            "services": [{"id": s.id, "name": s.name} for s in c.services],
+            "services": [{"id": s.id, "name": s.name} for s in c.services if s.name in mine],
             "therapists": [{"id": t.id, "name": t.name, "credentials": t.credentials,
-                            "gender": t.gender, "services": list(t.services)}
-                           for t in c.therapists],
-        } for c in directory.clinics],
-        "services": [{"id": s.id, "name": s.name} for s in directory.services],
+                            "gender": t.gender, "services": [name for name in t.services if name in mine]}
+                           for t in c.therapists if mine.intersection(t.services)],
+        } for c in directory.clinics if scope.has_office(c.id)],
+        "services": [{"id": s.id, "name": s.name} for s in directory.services if s.name in mine],
     }
 
 

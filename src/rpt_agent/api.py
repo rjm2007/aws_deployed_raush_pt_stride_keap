@@ -1,6 +1,9 @@
+import json
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 
 from .agent.router import router as agent_router
 from .config import get_settings
@@ -16,6 +19,7 @@ from .routes import (
     leads_router,
     n8n_router,
     sms_agent_test_router,
+    team_router,
     twilio_router,
     vapi_router,
 )
@@ -67,6 +71,7 @@ app.include_router(health_router)
 app.include_router(availability_router)
 app.include_router(booking_tools_router)
 app.include_router(dashboard_router)
+app.include_router(team_router)
 app.include_router(demo_form_router)
 app.include_router(dashboard_calendar_router)
 app.include_router(agent_router)
@@ -78,6 +83,14 @@ app.include_router(keap_router)
 app.include_router(n8n_router)
 app.include_router(vapi_router)
 app.include_router(twilio_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def refuse_input(_request: Request, error: RequestValidationError) -> Response:
+    """FastAPI's own 422 answer, in plain ASCII JSON: it repeats the input, and half an emoji in it
+    cannot be written as UTF-8 (the refusal itself became a 500)."""
+    body = json.dumps({"detail": jsonable_encoder(error.errors())})
+    return Response(body, status_code=422, media_type="application/json")
 
 
 @app.middleware("http")

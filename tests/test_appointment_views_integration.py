@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from dashboard_people import person
 from test_stride_import_integration import (  # noqa: F401 (env is a fixture)
     APPOINTMENT_HEADER,
     PATIENT_HEADER,
@@ -20,8 +21,8 @@ from test_stride_import_integration import (  # noqa: F401 (env is a fixture)
 
 from rpt_agent.routes import dashboard
 from rpt_agent.routes import dashboard_calendar as calendar
-from rpt_agent.security import DashboardActor
 from rpt_agent.services import appointment_views as av
+from rpt_agent.services.staff_access import FULL_ACCESS
 
 pytestmark = pytest.mark.integration
 
@@ -89,7 +90,7 @@ def test_every_kind_of_booking_is_tagged_and_named(booked):
         "'call-elliot-1',%s)",
         (elliot, practice, start, start + timedelta(hours=1), case, dialed + timedelta(seconds=84)))
 
-    records, truncated = av.load_records(db, practice, lower=now - timedelta(days=1),
+    records, truncated = av.load_records(db, practice, scope=FULL_ACCESS, lower=now - timedelta(days=1),
                                          upper=now + timedelta(days=30))
     assert not truncated
     by_id = {r["id"]: r for r in records}
@@ -112,7 +113,7 @@ def test_every_kind_of_booking_is_tagged_and_named(booked):
     assert bookings[str(elliot)]["tag"] == "elliot"
 
     # Upcoming-only window (home page): the past is excluded, open upper end works.
-    upcoming, _ = av.load_records(db, practice, lower=now)
+    upcoming, _ = av.load_records(db, practice, scope=FULL_ACCESS, lower=now)
     assert {r["id"] for r in upcoming} == set(by_id)
 
 
@@ -130,13 +131,13 @@ def test_stride_copy_wins_and_a_removed_visit_stays_hidden(booked):
     ctx.drop("appointments_20261001100000.csv", csv_bytes(APPOINTMENT_HEADER, [
         appointment("9100", "201", "7100", future_day(5), status="Cancel")]))
     ctx.tick()
-    records, _ = av.load_records(db, practice, lead_ids=[lead])
+    records, _ = av.load_records(db, practice, scope=FULL_ACCESS, lead_ids=[lead])
     # One visit, Stride's version (cancelled), still credited to Elliot.
     assert [(r["id"], r["state"], r["tag"]) for r in records] == [("stride:9100", "cancelled", "elliot")]
 
     db.execute("update stride_appointments set deleted_at=now() where practice_id=%s and stride_id=9100",
                (practice,))
-    records, _ = av.load_records(db, practice, lead_ids=[lead])
+    records, _ = av.load_records(db, practice, scope=FULL_ACCESS, lead_ids=[lead])
     assert records == []  # removed in Stride: neither copy shows
 
 
@@ -165,9 +166,9 @@ def test_elliot_booking_waits_for_approval_until_the_stride_export_shows_it(book
     lead = ctx.lead("Ada Lovelace", dob="1991-02-02", phone="+15552010002")
     day = future_day(5)
     _ours(ctx, lead, _at(day, 10), stride_id=9200, case=case)
-    actor = DashboardActor("review", "review@example.test", practice_id=practice)
+    actor = person("review", practice_id=practice)
 
-    (waiting,), _ = av.load_records(db, practice, lead_ids=[lead])
+    (waiting,), _ = av.load_records(db, practice, scope=FULL_ACCESS, lead_ids=[lead])
     assert waiting["id"] == "stride:9200"
     assert (waiting["approval"], waiting["stride_status"], waiting["source"]) == ("waiting", None, "elliot")
     assert waiting["patient_name"] == "Lovelace, Ada" and waiting["visit_kind"] == "first_visit"
@@ -182,7 +183,7 @@ def test_elliot_booking_waits_for_approval_until_the_stride_export_shows_it(book
     ctx.drop("appointments_20261001100000.csv", csv_bytes(APPOINTMENT_HEADER, [
         appointment("9200", "201", "7200", day, status="U")]))
     ctx.tick()
-    (seen,), _ = av.load_records(db, practice, lead_ids=[lead])
+    (seen,), _ = av.load_records(db, practice, scope=FULL_ACCESS, lead_ids=[lead])
     assert seen["id"] == "stride:9200" and seen["record_from"] == "Stride"
     assert (seen["approval"], seen["stride_status"], seen["source"]) == ("in_stride", "unmarked", "elliot")
     assert seen["patient_name"] == "Lovelace, Ada" and seen["visit_type"] == "Initial Evaluation"
@@ -196,7 +197,7 @@ def test_elliot_booking_waits_for_approval_until_the_stride_export_shows_it(book
             appointment("9200", "201", "7200", day, status=letter,
                         modified=f"2026-10-01 11:{minute:02d}:00")]))
         ctx.tick()
-        (seen,), _ = av.load_records(db, practice, lead_ids=[lead])
+        (seen,), _ = av.load_records(db, practice, scope=FULL_ACCESS, lead_ids=[lead])
         assert (seen["approval"], seen["stride_status"]) == ("in_stride", status)
 
 
@@ -211,7 +212,7 @@ def test_waiting_list_is_upcoming_first_and_skips_what_is_off_the_books(booked):
     _ours(ctx, later, now + timedelta(days=9), stride_id=9300, case=case)
     _ours(ctx, gone, now + timedelta(days=3), case=case)
     db.execute("update appointments set state='cancelled' where lead_id=%s", (gone,))
-    records, truncated = av.waiting_records(db, practice, now)
+    records, truncated = av.waiting_records(db, practice, now, scope=FULL_ACCESS)
     assert not truncated
     assert [r["lead_id"] for r in records] == [soon, later, late]
     assert all(r["approval"] == "waiting" for r in records)
@@ -219,7 +220,7 @@ def test_waiting_list_is_upcoming_first_and_skips_what_is_off_the_books(booked):
     # Over the limit, old unapproved visits are dropped, never the upcoming ones.
     older = ctx.lead("Lead 9", phone="+15552010009")
     _ours(ctx, older, now - timedelta(days=20), case=case)
-    records, truncated = av.waiting_records(db, practice, now, limit=3)
+    records, truncated = av.waiting_records(db, practice, now, limit=3, scope=FULL_ACCESS)
     assert truncated and [r["lead_id"] for r in records] == [soon, later, late]
 
 
@@ -227,7 +228,7 @@ def test_practitioners_carry_a_role_ours_first_then_strides(booked):
     ctx = booked
     _booking_setup(ctx)
     db, practice = ctx.db, ctx.practice_id
-    actor = DashboardActor("review", "review@example.test", practice_id=practice)
+    actor = person("review", practice_id=practice)
     first, last = datetime.now(UTC).date(), datetime.now(UTC).date() + timedelta(days=1)
 
     def roles():
@@ -273,7 +274,7 @@ def test_open_slots_are_the_cached_open_ones_once_per_clinician_and_day(booked):
     _ours(ctx, lead, _at(day, 11), case=case)
 
     result = calendar.appointment_calendar(
-        DashboardActor("review", "review@example.test", practice_id=practice),
+        person("review", practice_id=practice),
         datetime.now(UTC).date() - timedelta(days=2), date.fromisoformat(next_day), lead_id=lead)
     assert [r["lead_id"] for r in result["appointments"]] == [lead]  # the lead filter is for visits only
     joe = {"practitioner_id": "3", "practitioner_name": "Joe Smith"}
@@ -291,7 +292,7 @@ def test_open_slots_are_the_cached_open_ones_once_per_clinician_and_day(booked):
     # A clinician we no longer book for: their cached open slots are not shown.
     db.execute("update clinicians set is_active=false where id=%s", (clinician,))
     result = calendar.appointment_calendar(
-        DashboardActor("review", "review@example.test", practice_id=practice),
+        person("review", practice_id=practice),
         datetime.now(UTC).date() - timedelta(days=2), date.fromisoformat(next_day), lead_id=lead)
     assert result["open_slots"] == []
 
@@ -325,7 +326,7 @@ def test_each_visit_and_open_time_is_in_its_clinics_own_zone(booked):
         "'America/New_York','open')",
         (practice, clinician, laguna, morning + timedelta(hours=2), morning + timedelta(hours=3),
          day, time(12)))
-    actor = DashboardActor("review", "review@example.test", practice_id=practice)
+    actor = person("review", practice_id=practice)
 
     result = calendar.appointment_calendar(actor, day, day)
     assert result["timezone"] == "America/Los_Angeles"

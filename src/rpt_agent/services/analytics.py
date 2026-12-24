@@ -4,10 +4,12 @@ from .lead_review import FRONT_DESK_REASON
 from .lead_stage import STAGE_SQL
 from .lead_status import ALREADY_BOOKED_REASON
 from .review import REPLACED_REASONS
+from .staff_access import AccessScope
 
 # Aggregate each one-to-many table before joining. A lead with two calls and three
 # texts contributes two calls, three texts and just one sample to each median.
 # ROLLUP computes All from the same rows, including when there are no leads.
+# {{scope}} limits it to one viewer's offices, {{known}} drops texts and handoffs of no visible lead.
 ANALYTICS_SQL = f"""
 with messages as (
     select lead_id, count(*) as sent,
@@ -43,7 +45,7 @@ with messages as (
     select l.id as lead_id, l.location, {STAGE_SQL} as stage, l.needs_review,
            l.created_at, l.status, l.status_changed_at, l.status_reason,
            (l.created_at at time zone p.timezone)::date = (now() at time zone p.timezone)::date as today
-    from leads l join practices p on p.id=l.practice_id
+    from leads l join practices p on p.id=l.practice_id where {{scope}}
 ), facts as (
     select coalesce(nullif(trim(location),''),'No location') as office, stage, needs_review, today,
            sent, delivered, failed, attempted, completed, reached, logged, seconds, cost, visits, handoffs,
@@ -68,6 +70,7 @@ with messages as (
     -- Keep historical outbound texts and handoffs whose lead can no longer be identified.
     full join messages using (lead_id)
     full join handoffs using (lead_id)
+    where {{known}}
 )
 select office,
        count(*) filter (where stage='new') as new,
@@ -130,10 +133,14 @@ def _metrics(row: dict, counts: dict[str, int]) -> dict:
     }
 
 
-def load_analytics(conn) -> dict:
-    """Return the same counts and metrics for each lead location and for All."""
+def load_analytics(conn, *, scope: AccessScope) -> dict:
+    """Return the same counts and metrics for each lead location and for All (= the viewer's
+    offices together)."""
+    # After the full joins a text whose lead is in another office looks like one with no lead.
+    sql = ANALYTICS_SQL.format(scope=scope.leads("l"),
+                               known="stage is not null" if scope.limited else "true")
     administrative = [*REPLACED_REASONS, FRONT_DESK_REASON, ALREADY_BOOKED_REASON, "closed from the board"]
-    rows = conn.execute(ANALYTICS_SQL, {"administrative": administrative}).fetchall()
+    rows = conn.execute(sql, {"administrative": administrative}).fetchall()
     by_location = {}
     metrics_by_location = {}
     for row in rows:

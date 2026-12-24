@@ -5,17 +5,17 @@ from uuid import uuid4
 
 import clinic_fixture
 import pytest
+from dashboard_people import person, signed_in
 from fastapi.testclient import TestClient
 
 import rpt_agent.routes.dashboard as dashboard_routes
 from rpt_agent.api import app
 from rpt_agent.config import get_settings
-from rpt_agent.security import DashboardActor
 from rpt_agent.services.delivery import _call_text_artifacts
 
 
 def test_employee_cannot_delete_lead_or_create_global_cadence():
-    employee = DashboardActor("staff-1", "employee@example.test", role="employee")
+    employee = person("staff-1", role="employee")
     with pytest.raises(Exception) as delete_error:
         dashboard_routes.delete_dashboard_lead(uuid4(), employee)
     assert delete_error.value.status_code == 403
@@ -168,6 +168,8 @@ class SnapshotConnection:
                 ),
             }
             return Result([dict(row, office="Dana Point"), dict(row, office=None)])
+        if sql.startswith(("select id,name,is_active from booking_locations", "select id,name,is_active from case_types")):
+            return Result([])
         if "distinct coalesce(nullif(trim(owner)" in sql:
             return Result([{"owner": "Unassigned"}])
         if "as day," in sql:
@@ -210,7 +212,7 @@ class CreateLeadConnection:
             return Result(
                 [{"id": uuid4(), "full_name": self.existing_phone_owner, "lead_type": "Knee",
                   "status": "closed_no_response", "cadence_state": "completed",
-                  "call_opt_out": False, "sms_opt_out": False}]
+                  "call_opt_out": False, "sms_opt_out": False, "visible": True}]
                 if self.existing_phone_owner else []
             )
         if sql.startswith("update leads set call_opt_out=call_opt_out"):
@@ -371,12 +373,7 @@ def test_employee_http_requests_cannot_reach_admin_only_writes(monkeypatch):
 
     monkeypatch.setattr(dashboard_routes, "transaction", forbidden_transaction)
     client = TestClient(app)
-    headers = {
-        "X-Dashboard-Token": "x" * 32,
-        "X-Dashboard-User-ID": "employee1",
-        "X-Dashboard-User-Name": "Test%20Team%20Member",
-        "X-Dashboard-User-Role": "employee",
-    }
+    headers = signed_in("employee1", "Test Team Member", "employee")
     requests = [
         ("DELETE", f"leads/{uuid4()}", None),
         ("POST", "cadence-versions", {}),
@@ -409,12 +406,7 @@ def test_removed_lead_editing_and_personalization_never_reach_database(monkeypat
         raise AssertionError("Removed feature reached the database")
 
     monkeypatch.setattr(dashboard_routes, "transaction", forbidden_transaction)
-    headers = {
-        "X-Dashboard-Token": "x" * 32,
-        "X-Dashboard-User-ID": "synthetic-user",
-        "X-Dashboard-User-Name": "Synthetic%20User",
-        "X-Dashboard-User-Role": role,
-    }
+    headers = signed_in("synthetic-user", "Synthetic User", role)
     lead_id = uuid4()
     requests = [
         ("PATCH", f"leads/{lead_id}", {"first_name": "Changed"}, 405),
@@ -422,7 +414,8 @@ def test_removed_lead_editing_and_personalization_never_reach_database(monkeypat
         ("PUT", f"leads/{lead_id}/message-overrides/1", {"body": "Override"}, 404),
         ("DELETE", f"leads/{lead_id}/message-overrides/1", None, 404),
         ("GET", f"cadence-versions?lead_id={lead_id}", None, 410),
-        ("POST", "cadence-versions", {"lead_id": str(lead_id)}, 422),
+        # An admin-only page answers 403 before it looks at what was sent.
+        ("POST", "cadence-versions", {"lead_id": str(lead_id)}, 422 if role == "super_admin" else 403),
     ]
     try:
         for method, path, body, status in requests:
@@ -444,12 +437,7 @@ def test_dashboard_snapshot_uses_authenticated_actor(monkeypatch):
     try:
         response = TestClient(app).get(
             "/api/v1/dashboard/snapshot",
-            headers={
-                "X-Dashboard-Token": "x" * 32,
-                "X-Dashboard-User-ID": "staff-1",
-                "X-Dashboard-User-Name": "Test%20Administrator",
-                "X-Dashboard-User-Role": "super_admin",
-            },
+            headers=signed_in("staff-1", "Test Administrator", "super_admin"),
         )
         assert response.status_code == 200
         body = response.json()
@@ -488,12 +476,7 @@ def test_second_lead_on_the_same_phone_number_is_allowed_with_a_warning(monkeypa
                 "owner": "Sarah Johnson",
                 "contact_consent": True,
             },
-            headers={
-                "X-Dashboard-Token": "x" * 32,
-                "X-Dashboard-User-ID": "staff-1",
-                "X-Dashboard-User-Name": "Test%20Administrator",
-                "X-Dashboard-User-Role": "super_admin",
-            },
+            headers=signed_in("staff-1", "Test Administrator", "super_admin"),
         )
         assert response.status_code == 201, response.json()
         assert "Rudraksh Mehta (Knee)" in response.json()["warning"]
@@ -530,12 +513,7 @@ def test_dashboard_create_lead_persists_and_materializes(monkeypatch, user_id, r
         "owner_user_id": "someone-else",
         "contact_consent": True,
     }
-    headers = {
-        "X-Dashboard-Token": "x" * 32,
-        "X-Dashboard-User-ID": user_id,
-        "X-Dashboard-User-Name": "Synthetic%20Creator",
-        "X-Dashboard-User-Role": role,
-    }
+    headers = signed_in(user_id, "Synthetic Creator", role)
     try:
         denied = TestClient(app).post(
             "/api/v1/dashboard/leads",
@@ -574,12 +552,7 @@ def test_dashboard_lead_detail_uses_database_phone_and_event_progress(monkeypatc
     try:
         response = TestClient(app).get(
             f"/api/v1/dashboard/leads/{connection.lead_id}",
-            headers={
-                "X-Dashboard-Token": "x" * 32,
-                "X-Dashboard-User-ID": "staff-1",
-                "X-Dashboard-User-Name": "Test%20Administrator",
-                "X-Dashboard-User-Role": "super_admin",
-            },
+            headers=signed_in("staff-1", "Test Administrator", "super_admin"),
         )
         assert response.status_code == 200
         lead = response.json()["lead"]
@@ -608,12 +581,7 @@ def _get_lead_detail(monkeypatch, connection):
     try:
         return TestClient(app).get(
             f"/api/v1/dashboard/leads/{connection.lead_id}",
-            headers={
-                "X-Dashboard-Token": "x" * 32,
-                "X-Dashboard-User-ID": "employee1",
-                "X-Dashboard-User-Name": "Test%20Employee",
-                "X-Dashboard-User-Role": "employee",
-            },
+            headers=signed_in("employee1", "Test Employee", "employee"),
         )
     finally:
         get_settings.cache_clear()
@@ -754,12 +722,7 @@ def test_board_booked_stops_outreach_and_tells_the_sheet(monkeypatch):
         response = TestClient(app).post(
             f"/api/v1/dashboard/leads/{connection.lead_id}/stage",
             json={"stage": "booked"},
-            headers={
-                "X-Dashboard-Token": "x" * 32,
-                "X-Dashboard-User-ID": "staff-1",
-                "X-Dashboard-User-Name": "Test%20Administrator",
-                "X-Dashboard-User-Role": "super_admin",
-            },
+            headers=signed_in("staff-1", "Test Administrator", "super_admin"),
         )
         assert response.status_code == 200, response.json()
         statements = connection.statements
@@ -790,12 +753,7 @@ def test_restart_clears_skipped_steps_not_only_planned(monkeypatch):
     response = TestClient(app).post(
         f"/api/v1/dashboard/leads/{connection.lead_id}/stage",
         json={"stage": "new"},
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     assert response.status_code == 200
 
@@ -881,7 +839,7 @@ def test_cadence_draft_saves_names_using_actual_day_and_blocks_legacy_personaliz
         yield connection
 
     monkeypatch.setattr(dashboard_routes, "transaction", fake_transaction)
-    actor = DashboardActor("admin", "admin@example.test", display_name="Synthetic Admin")
+    actor = person("admin", name="Synthetic Admin")
     payload = dashboard_routes.CadenceVersionUpdate(name="Synthetic draft", steps=[
         {"day_offset": 5, "channel": "call", "description": "Day 0 initial scheduling call"},
         {"day_offset": 13, "channel": "sms", "description": "Follow-up", "sms_body": "Synthetic message"},
@@ -916,12 +874,7 @@ def test_global_activation_replans_only_planned_work_and_preserves_pause(monkeyp
     )
     response = TestClient(app).post(
         "/api/v1/dashboard/cadence-versions/4/activate",
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     assert response.status_code == 200
     assert response.json()["replanned_leads"] == 1
@@ -948,12 +901,7 @@ def test_archived_global_version_can_be_reactivated(monkeypatch):
     monkeypatch.setattr(dashboard_routes, "materialize_cadence", lambda *args, **kwargs: 1)
     response = TestClient(app).post(
         "/api/v1/dashboard/cadence-versions/4/activate",
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     assert response.status_code == 200
     assert response.json()["status"] == "active"
@@ -963,12 +911,7 @@ def test_cadence_version_rejects_empty_sms_copy(monkeypatch):
     get_settings.cache_clear()
     response = TestClient(app).put(
         "/api/v1/dashboard/cadence-versions/4",
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
         json={
             "name": "Month cadence",
             "steps": [{
@@ -1014,12 +957,7 @@ def test_published_global_step_status_can_be_changed_inline(monkeypatch):
     response = TestClient(app).patch(
         "/api/v1/dashboard/cadence-steps/12",
         json={"is_active": False},
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     assert response.status_code == 200
     assert response.json()["is_active"] is False
@@ -1061,12 +999,7 @@ def test_cadence_version_delete_is_soft_and_active_is_protected(monkeypatch):
     monkeypatch.setattr(dashboard_routes, "transaction", fake_transaction)
     response = TestClient(app).delete(
         "/api/v1/dashboard/cadence-versions/7",
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     assert response.status_code == 200
     assert response.json()["status"] == "deleted"
@@ -1081,12 +1014,7 @@ def test_cadence_version_delete_is_soft_and_active_is_protected(monkeypatch):
     monkeypatch.setattr(dashboard_routes, "transaction", active_transaction)
     response = TestClient(app).delete(
         "/api/v1/dashboard/cadence-versions/7",
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     assert response.status_code == 409
     assert not any("status='deleted'" in sql for sql in active.statements)
@@ -1121,12 +1049,7 @@ def test_only_deleted_cadence_versions_can_be_permanently_deleted(monkeypatch):
     monkeypatch.setattr(dashboard_routes, "transaction", fake_transaction)
     response = TestClient(app).delete(
         "/api/v1/dashboard/cadence-versions/7/permanent",
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     assert response.status_code == 200
     assert response.json()["status"] == "permanently_deleted"
@@ -1142,12 +1065,7 @@ def test_only_deleted_cadence_versions_can_be_permanently_deleted(monkeypatch):
     monkeypatch.setattr(dashboard_routes, "transaction", protected_transaction)
     response = TestClient(app).delete(
         "/api/v1/dashboard/cadence-versions/7/permanent",
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     assert response.status_code == 409
     assert not any(sql.startswith("delete from cadence_versions") for sql in protected.statements)
@@ -1223,12 +1141,7 @@ def test_saved_sms_templates_support_create_rename_and_permanent_delete(monkeypa
         yield connection
 
     monkeypatch.setattr(dashboard_routes, "transaction", fake_transaction)
-    headers = {
-        "X-Dashboard-Token": "x" * 32,
-        "X-Dashboard-User-ID": "staff-1",
-        "X-Dashboard-User-Name": "Test%20Administrator",
-        "X-Dashboard-User-Role": "super_admin",
-    }
+    headers = signed_in("staff-1", "Test Administrator", "super_admin")
     client = TestClient(app)
     response = client.post(
         "/api/v1/dashboard/message-templates",
@@ -1261,12 +1174,7 @@ def test_saved_sms_templates_support_create_rename_and_permanent_delete(monkeypa
     response = TestClient(app).patch(
         "/api/v1/dashboard/cadence-versions/7/name",
         json={"name": "Thirty-day follow-up"},
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     assert response.status_code == 200
     assert response.json()["name"] == "Thirty-day follow-up"
@@ -1324,12 +1232,7 @@ def _delete_lead(connection, monkeypatch):
     monkeypatch.setattr(dashboard_routes, "transaction", fake_transaction)
     return TestClient(app).delete(
         f"/api/v1/dashboard/leads/{uuid4()}",
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
 
 
@@ -1405,12 +1308,7 @@ def _set_rules(connection, monkeypatch, body, role="super_admin"):
     return TestClient(app).post(
         f"/api/v1/dashboard/leads/{uuid4()}/contact-rules",
         json=body,
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": role,
-        },
+        headers=signed_in("staff-1", "Test Administrator", role),
     )
 
 
@@ -1543,12 +1441,7 @@ def test_activating_a_version_leaves_leads_already_in_outreach_alone(monkeypatch
     monkeypatch.setattr(dashboard_routes, "materialize_cadence", lambda *a, **k: 1)
     response = TestClient(app).post(
         "/api/v1/dashboard/cadence-versions/4/activate",
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     assert response.status_code == 200
 
@@ -1591,9 +1484,7 @@ def _template_request(connection, monkeypatch, method, path, body):
     monkeypatch.setattr(dashboard_routes, "transaction", fake_transaction)
     return TestClient(app).request(
         method, f"/api/v1/dashboard/{path}", json=body,
-        headers={"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "staff-1",
-                 "X-Dashboard-User-Name": "Test%20Administrator",
-                 "X-Dashboard-User-Role": "super_admin",},
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
 
 
@@ -1669,8 +1560,7 @@ def test_adding_a_lead_in_the_dashboard_is_off_by_default(monkeypatch):
         AssertionError("no database work when adding is switched off")))
     response = TestClient(app).post(
         "/api/v1/dashboard/leads",
-        headers={"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "admin",
-                 "X-Dashboard-User-Name": "Admin", "X-Dashboard-User-Role": "super_admin"},
+        headers=signed_in("admin", "Admin", "super_admin"),
         json={"idempotency_key": "k" * 12, "first_name": "Asha", "last_name": "Rao",
               "phone": "5555550101", "date_of_birth": "1990-01-16", "lead_type": "Ortho",
               "location": "Dana Point", "contact_consent": True},
@@ -1707,12 +1597,7 @@ def _resume(connection, monkeypatch):
     response = TestClient(app).post(
         f"/api/v1/dashboard/leads/{connection.lead['id']}/cadence",
         json={"action": "resume"},
-        headers={
-            "X-Dashboard-Token": "x" * 32,
-            "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Test%20Administrator",
-            "X-Dashboard-User-Role": "super_admin",
-        },
+        headers=signed_in("staff-1", "Test Administrator", "super_admin"),
     )
     get_settings.cache_clear()
     return response
@@ -1769,10 +1654,7 @@ def test_lead_list_and_board_refuse_bad_input_with_422(monkeypatch, path):
 
     monkeypatch.setattr(dashboard_routes, "transaction", forbidden_transaction)
     try:
-        response = TestClient(app).get(f"/api/v1/dashboard/{path}", headers={
-            "X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "staff-1",
-            "X-Dashboard-User-Name": "Staff", "X-Dashboard-User-Role": "employee",
-        })
+        response = TestClient(app).get(f"/api/v1/dashboard/{path}", headers=signed_in("staff-1", "Staff", "employee"))
         assert response.status_code == 422, (path, response.status_code)
     finally:
         get_settings.cache_clear()
@@ -1820,8 +1702,7 @@ def test_a_step_skipped_while_the_patient_texted_has_its_own_activity_line():
 
 # --- clinics from the database (owner, 2026-11-26) ---------------------------------------------------
 
-STAFF = {"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "admin",
-         "X-Dashboard-User-Name": "Admin", "X-Dashboard-User-Role": "super_admin"}
+STAFF = signed_in("admin", "Admin", "super_admin")
 
 
 @pytest.fixture

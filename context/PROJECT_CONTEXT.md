@@ -1,6 +1,6 @@
 # RPT Agent — Complete Project Context and Handoff
 
-Last updated 2026-12-22 (Asia/Kolkata)
+Last updated 2026-12-24 (Asia/Kolkata)
 
 This is the durable context file for future Codex, Claude, and human development sessions. Read this file
 before changing the project. Update it whenever a material decision, schema migration, integration contract,
@@ -764,7 +764,7 @@ Run the terminal-only lead assistant after configuring `MOONSHOT_API_KEY`; leave
 until real-patient use is formally approved:
 
 ```powershell
-rpt agent --api-url http://localhost:8000
+rpt agent --login-id admin --api-url http://localhost:8000
 ```
 
 Start the reserved ngrok domain:
@@ -837,10 +837,8 @@ npm.cmd run build
   enable real-patient export until contractual/privacy/security review is complete.
 - This workstation has a `MOONSHOT_API_KEY` only in the git-ignored environment. A no-lead dashboard-feature
   smoke test passed through terminal, FastAPI, LangChain streaming, and Kimi without sending patient context.
-- Assistant request limiting is correctly serialized per claimed actor, but dashboard authentication still
-  uses one shared token and trusts caller-supplied actor headers. A token holder can claim another actor and
-  bypass per-actor limits/audit attribution; bind actor identity to the authenticated session before broad
-  multi-operator production use.
+- Since migration 062 the actor is loaded from `staff_users` on every request. The dashboard server still vouches
+  for who signed in with one shared token, so `DASHBOARD_API_TOKEN` must stay on the two servers only.
 - A canceled terminal stream now exits cleanly, but the already-started upstream Kimi request may continue
   until its HTTP attempt settles. Treat cancellation as a UI/history action, not a guaranteed cost cancel.
 - Selected-lead context currently loads six related datasets before streaming. The tested synthetic record
@@ -3430,3 +3428,43 @@ Independent reviewer and breaker (24 voice + 24 SMS chats) found, fixed here:
   `tests/test_dashboard.py` and added frontend `app/dashboard-data.test.ts`. Verified the sums
   across offices, midnight in the practice time zone, null versus zero and the rendered Analytics
   page with synthetic data for All Locations, Dana Point and an empty office. No deployment.
+
+### 2026-12-24 — Staff logins limited by office and service (built and tested locally)
+
+- Migration `062_staff_logins.sql`: `staff_users`, `staff_user_offices`, `staff_user_services`. No people in it.
+- `services/staff_access.py` is the one office + service rule; every dashboard list, count, lead page, write,
+  calendar, analytics, Stride patient and assistant query uses it. `access_rules.py` names the rule of every
+  dashboard route and a route without one is refused.
+- `security.py` loads the person from the database on each request (role, offices, services, on/off, session
+  version). `X-Dashboard-User-Name` and `X-Dashboard-User-Role` are no longer read.
+- `routes/team.py`: sign-in checks for the dashboard server, `/me`, and the admin-only Team page API. Changes run
+  one at a time under an advisory lock, so the last admin cannot be lost. All are in `dashboard_audit_log`.
+- `rpt staff-add` / `rpt staff-list` add the first admin; `rpt agent` now needs `--login-id`.
+- Deploy with the dashboard in one go (`rpt migrate`, `rpt staff-add`, backend, dashboard): the old dashboard
+  cannot talk to this backend. No deployment yet.
+- After the first check round: access uses its own case matching (a general pelvic case is for every pelvic
+  service, fragments like "health" count as unknown); a Stride visit's office is its location name first, closed
+  offices included; `db.py` turns Postgres JIT off and the lead list filters each table once (3.5 s to 0.4 s with
+  5,000 leads, 10,000 Stride patients and 50,000 visits); closed offices can be kept on the Team page;
+  `rpt staff-add` changes only what is named.
+- Owner's decision: a person who may open a lead sees all its visits, also of another office or service
+  (Overview, the Appointments tab, the assistant).
+- After the second round: a case naming two services is for people with either, a full service name or alias
+  among other words counts ("PT eval"), and Postgres and Python treat pasted spaces alike.
+
+### 2026-12-24 — Hub feed: CRM_Pipeline and CRM_Tasks in the client's sheet (built and tested locally)
+
+- Kevin asked for a per-office feed into his Hub Google Sheet. `services/hub_feed.py` writes two tabs from the
+  sheet-worker's loop in both Sheet modes: counts per day + office (exactly `load_analytics`) and the leads that
+  need a person. See `docs/HUB_FEED.md`. No migration, no change to outreach.
+- Settings (off by default): `HUB_FEED_ENABLED`, `HUB_SHEET_ID`, `HUB_FEED_MINUTES`, `HUB_NO_ANSWER_DAYS`; same
+  service account as the lead Sheet, links from `DASHBOARD_PUBLIC_URL`.
+- No answer = `closed_no_response` with cadence `completed` (only the worker's sweep sets that pair), or the
+  spent cadence just before it. Front desk, replaced and restarted-elsewhere closes are `terminated`.
+- After an independent breaker and reviewer: the typed "Referred by" and Location never go out (Stride's
+  provider, clinic name or a fixed label), a bad Hub setting keeps the feed off instead of stopping services,
+  yesterday's "Leads Created Today" is corrected, "No booking after all calls and texts" when the patient was
+  reached, do not contact on any lead of the phone counts.
+- Tests: `test_hub_feed.py`, `test_hub_feed_integration.py` (real gspread against `tests/fake_hub_sheet.py`).
+  Run once by hand against the real demo Sheet (2026-12-24: totals equal Analytics, other tabs unchanged), not
+  deployed. Next: turn it on for the demo; later the client's own sheet.
