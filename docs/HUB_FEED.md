@@ -50,6 +50,13 @@ with `SHEET_SYNC_ENABLED=false`.
 - Sorting or deleting rows in the moment between our read and our write can put a row's numbers on another row.
 - Each Google request has a time limit (5 s to connect, 20 s without data), but a reply that trickles in
   slowly has no overall limit and would hold up the lead Sheet sync meanwhile.
+- Referring Provider is Stride's own provider name. Text somebody typed into that name in Stride goes out as it is.
+- One misspelt Location ("dana point") counts for the right clinic but leaves that clinic's two medians blank
+  until it is corrected: a median of two groups cannot be worked out from their medians.
+- "Leads Created Today" misses a lead created after the day's last run when it is the day's first with no
+  location or an unknown one. Renaming or deactivating a clinic can count its leads twice in yesterday's cell.
+- Do not contact counts per phone: relatives who share one are treated as one person.
+- A booked lead with an open review card is not in CRM_Tasks. A review from before review codes shows "Needs review".
 
 ## Check it locally
 

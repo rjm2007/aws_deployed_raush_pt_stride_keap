@@ -2,8 +2,8 @@
 
 Two tabs, written by the sheet-worker in both Sheet sync modes, off unless HUB_FEED_ENABLED:
 
-- CRM_Pipeline: one row per Date + Office. The numbers are `load_analytics`, so they always equal the
-  dashboard's Analytics page: the pipeline as it is now and running totals; only "Leads Created
+- CRM_Pipeline: one row per Date + Office. The numbers are `load_analytics`, the dashboard's Analytics
+  page (medians are blank where several spellings of an office share a row): the pipeline as it is now and running totals; only "Leads Created
   Today" is daily. A run updates today's rows in place; of earlier days it only corrects yesterday's
   "Leads Created Today", for the leads created after that day's last run.
 - CRM_Tasks: every lead that needs a person right now, rewritten whole each run, so a lead that was
@@ -16,7 +16,8 @@ ours is refused. The database is read first, so a failed read leaves both tabs a
 
 Patient data: a lead is its display id and a dashboard link. Reason is a fixed label, never stored
 words (status_reason, call summaries and review messages can carry names or a diagnosis), and Office
-is a clinic's own name or a fixed label, never what was typed in Location. Values are typed cells, so a provider named "=IMPORTXML(...)" stays text.
+is a clinic's own name or a fixed label, never what was typed in Location. Values are typed cells, so
+a provider named "=IMPORTXML(...)" stays text.
 """
 
 from __future__ import annotations
