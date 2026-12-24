@@ -116,6 +116,13 @@ class Settings(BaseSettings):
     sheet_archive_days: int = Field(default=30, ge=1, le=3650)
     sheet_archive_hour: int = Field(default=3, ge=0, le=23)
     google_sheet_archive_tab: str = "Archive"
+    # Per-office feed into the client's Hub spreadsheet (services/hub_feed.py), written by the
+    # sheet-worker in both Sheet modes with the same service account. Links use DASHBOARD_PUBLIC_URL.
+    hub_feed_enabled: bool = False
+    hub_sheet_id: str = ""
+    hub_feed_minutes: int = Field(default=30, ge=5, le=1440)
+    # Days a lead nobody answered stays in CRM_Tasks after its last step.
+    hub_no_answer_days: int = Field(default=30, ge=1, le=365)
     # Stride CSV exports arrive over SFTP into the inbox; the stride-worker moves
     # each file to archive (imported) or error (unusable) once it is done.
     stride_import_enabled: bool = False
@@ -393,16 +400,19 @@ class Settings(BaseSettings):
                     errors.append("N8N_SHEET_KEY_ID is required when Sheet sync is enabled")
                 if len(self.n8n_sheet_webhook_secret) < 32:
                     errors.append("N8N_SHEET_WEBHOOK_SECRET must contain at least 32 characters")
-        if service in {"api", "sheet-worker"} and self.sheet_sync_enabled:
+        hub_feed = service == "sheet-worker" and self.hub_feed_enabled
+        if hub_feed or (service in {"api", "sheet-worker"} and self.sheet_sync_enabled):
             if not self.dashboard_public_url.startswith("https://"):
                 errors.append("DASHBOARD_PUBLIC_URL must use HTTPS")
             elif "example.com" in self.dashboard_public_url:
                 errors.append("DASHBOARD_PUBLIC_URL still contains the example hostname")
-        if service == "sheet-worker" and self.sheet_sync_enabled and self.sheet_sync_mode == "direct":
-            if not self.google_sheet_id:
-                errors.append("GOOGLE_SHEET_ID is required when SHEET_SYNC_MODE=direct")
-            if not Path(self.google_sheet_credentials_file).is_file():
-                errors.append("GOOGLE_SHEET_CREDENTIALS_FILE does not point to a readable key file")
+        direct = service == "sheet-worker" and self.sheet_sync_enabled and self.sheet_sync_mode == "direct"
+        if direct and not self.google_sheet_id:
+            errors.append("GOOGLE_SHEET_ID is required when SHEET_SYNC_MODE=direct")
+        if hub_feed and not self.hub_sheet_id.strip():
+            errors.append("HUB_SHEET_ID is required when HUB_FEED_ENABLED=true")
+        if (direct or hub_feed) and not Path(self.google_sheet_credentials_file).is_file():
+            errors.append("GOOGLE_SHEET_CREDENTIALS_FILE does not point to a readable key file")
         if service == "sheet-worker" and self.sheet_sync_enabled:
             if self.sheet_sync_mode == "n8n" and not self.n8n_sheet_webhook_url:
                 errors.append("N8N_SHEET_WEBHOOK_URL is required when Sheet sync is enabled")

@@ -3430,3 +3430,15 @@ Independent reviewer and breaker (24 voice + 24 SMS chats) found, fixed here:
   `tests/test_dashboard.py` and added frontend `app/dashboard-data.test.ts`. Verified the sums
   across offices, midnight in the practice time zone, null versus zero and the rendered Analytics
   page with synthetic data for All Locations, Dana Point and an empty office. No deployment.
+
+### 2026-12-24 — Hub feed: CRM_Pipeline and CRM_Tasks in the client's sheet (built and tested locally)
+
+- Kevin asked for a per-office feed into his Hub Google Sheet. `services/hub_feed.py` writes two tabs from the
+  sheet-worker's loop in both Sheet modes: counts per day + office (exactly `load_analytics`) and the leads that
+  need a person. See `docs/HUB_FEED.md`. No migration, no change to outreach.
+- Settings (off by default): `HUB_FEED_ENABLED`, `HUB_SHEET_ID`, `HUB_FEED_MINUTES`, `HUB_NO_ANSWER_DAYS`; same
+  service account as the lead Sheet, links from `DASHBOARD_PUBLIC_URL`.
+- No answer = `closed_no_response` with cadence `completed` (only the worker's sweep sets that pair), or the
+  spent cadence just before it. Front desk, replaced and restarted-elsewhere closes are `terminated`.
+- Tests: `test_hub_feed.py`, `test_hub_feed_integration.py` (real gspread against `tests/fake_hub_sheet.py`).
+  Not run against real Google Sheets, not deployed. Next: the client shares the sheet, then turn it on.

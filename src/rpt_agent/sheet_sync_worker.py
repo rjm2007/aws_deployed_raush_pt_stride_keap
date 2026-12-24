@@ -17,7 +17,7 @@ from .db import get_pool, record_integration_event, transaction
 from .observability import WorkflowTrace, configure_logging
 from .retry import retry_delay_seconds
 from .security import n8n_sheet_headers
-from .services import sheet_direct, sheet_lists
+from .services import hub_feed, sheet_direct, sheet_lists
 from .services.google_sheet import (
     SheetBackend,
     SheetGrid,
@@ -467,6 +467,7 @@ def main() -> None:
             logging.getLogger(__name__).exception(
                 "sheet_worker_tick_failed", extra={"event": "sheet_worker_tick_failed"}
             )
+        hub_feed.tick(settings)  # outside the try: a lead Sheet failure never stops the Hub feed
         time.sleep(max(0, settings.sheet_sync_poll_seconds - (time.monotonic() - started)))
 
 
