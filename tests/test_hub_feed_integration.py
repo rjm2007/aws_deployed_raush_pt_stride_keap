@@ -38,6 +38,7 @@ from rpt_agent.services.lead_review import resolve_review
 from rpt_agent.services.lead_status import mark_booked
 from rpt_agent.services.number_block import block_number
 from rpt_agent.services.review import flag_lead_for_review, hand_over_number
+from rpt_agent.services.staff_access import FULL_ACCESS
 from rpt_agent.worker import run_safety_checks
 
 pytestmark = pytest.mark.integration
@@ -193,7 +194,7 @@ def test_pipeline_equals_analytics_and_keeps_one_row_per_day_and_office(env):
 
     today = serial(datetime.now(TZ).date())
     with transaction() as conn:
-        analytics = load_analytics(conn)
+        analytics = load_analytics(conn, scope=FULL_ACCESS)
     first = env.pipeline()
     assert {office for _, office in first} >= {*OFFICES, "No location"}
     for (day, office), row in first.items():
@@ -275,7 +276,7 @@ def test_office_is_a_clinic_or_a_fixed_label(env):
     assert rows["Dana Point"][12:14] == ["", ""]  # three spellings merged: no median of medians
     # Nothing is lost: every count still adds up to the dashboard's All.
     with transaction() as conn:
-        analytics = load_analytics(conn)
+        analytics = load_analytics(conn, scope=FULL_ACCESS)
     counts, m = analytics["counts"], analytics["metrics"]
     closed = m["closed_by_reason"]
     assert [sum(row[i] for row in rows.values()) for i in [*range(2, 12), *range(14, 19)]] == [
@@ -287,7 +288,7 @@ def test_office_is_a_clinic_or_a_fixed_label(env):
 
 def load_offices():
     with transaction() as conn:
-        return load_analytics(conn)["counts_by_location"]
+        return load_analytics(conn, scope=FULL_ACCESS)["counts_by_location"]
 
 
 def test_tasks_hold_every_lead_that_needs_a_person_and_nobody_else(env):

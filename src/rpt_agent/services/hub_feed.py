@@ -37,6 +37,7 @@ from .google_sheet import SheetLayoutError, column_letter
 from .lead_review import TITLES
 from .lead_stage import CLOSED_STATUSES, STAGE_SQL
 from .lead_status import _window_for
+from .staff_access import FULL_ACCESS
 
 PIPELINE_TAB, TASKS_TAB = "CRM_Pipeline", "CRM_Tasks"
 PIPELINE_HEADER = (
@@ -173,7 +174,7 @@ def load_feed(conn, settings: Settings) -> Feed:
         raise RuntimeError("the practice is not in the database")
     now = practice["now"].astimezone(ZoneInfo(practice["timezone"]))
     directory = load_directory(conn, practice["id"])
-    analytics = load_analytics(conn)
+    analytics = load_analytics(conn, scope=FULL_ACCESS)
     rows = conn.execute(TASKS_SQL, {
         "closed_statuses": sorted(CLOSED_STATUSES),
         "no_answer_days": settings.hub_no_answer_days,
