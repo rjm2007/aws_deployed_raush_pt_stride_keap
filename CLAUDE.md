@@ -73,8 +73,13 @@ public port), `dashboard` (from `../rpt_frontend`) and `mock-stride`
 - **TEST_MODE**: compresses cadence days to minutes for `is_test` leads only; independent of provider modes.
 - **Idempotency**: provider callbacks dedupe on provider IDs; Sheet actions dedupe on `X-Request-ID`
   (`lead_action_requests`).
-- **Roles**: dashboard requests carry `X-Dashboard-User-ID/Name/Role` plus the server token; `super_admin`
-  is required for global cadence/template changes and deletes.
+- **Staff logins** (migration 062, `services/staff.py`): dashboard requests carry the server token,
+  `X-Dashboard-User-ID` (the `staff_users` id) and `X-Dashboard-Session-Version`. Role, offices and services are
+  read from the database on every request, never from a header. `super_admin` ("Admin") manages the team and
+  global cadence/template changes and deletes; everyone else is `employee` ("Staff").
+- **Office and service limits**: `services/staff_access.py` is the only place that decides which leads, visits
+  and Stride patients a person may see. Use `actor.access` in every new query. Every dashboard route needs a
+  line in `access_rules.py`, or it is refused and `tests/test_access_rules.py` fails.
 
 ## Conventions
 

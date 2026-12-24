@@ -4,6 +4,7 @@ from psycopg.types.json import Jsonb
 
 from .lead_stage import CLOSED_STATUSES
 from .sheet_sync import enqueue_sheet_update
+from .staff_access import FULL_ACCESS, AccessScope
 
 # Skipped by pause/review so Resume can restore only these rows, not DNC/closed skips.
 PAUSE_SKIP_REASON = "paused_for_review"
@@ -165,7 +166,8 @@ REPLACED_REASONS = (REPLACED_REASON, RESTARTED_REASON)
 
 
 def hand_over_number(
-    conn, *, practice_id: int, phone: str, lead_id: str, reason: str = REPLACED_REASON
+    conn, *, practice_id: int, phone: str, lead_id: str, reason: str = REPLACED_REASON,
+    scope: AccessScope = FULL_ACCESS,
 ) -> str | None:
     """Make `lead_id` the one lead working this phone number.
 
@@ -178,11 +180,13 @@ def hand_over_number(
     here (its history stays). Opt-outs belong to the person, not the referral,
     so the new lead inherits any the number already has.
 
-    Returns a warning naming the other leads on the number, or None.
+    Returns a warning naming the other leads on the number, or None. The number is taken over
+    whatever office the other leads are at, but the warning only names those in `scope`: a staff
+    member must not learn about another office's patients from it.
     """
     others = conn.execute(
         "select id,full_name,lead_type,status,cadence_state,call_opt_out,sms_opt_out,"
-        "status_changed_at "
+        "status_changed_at," + scope.leads("leads") + " as visible "
         "from leads where practice_id=%s and phone_e164=%s and id<>%s "
         "order by created_at for update",
         (practice_id, phone, lead_id),
@@ -229,6 +233,9 @@ def hand_over_number(
             lead_id,
         ),
     )
+    others = [o for o in others if o["visible"]]
+    if not others:
+        return None
     names = ", ".join(
         f"{o['full_name']} ({o['lead_type']})" if o["lead_type"] else str(o["full_name"])
         for o in others

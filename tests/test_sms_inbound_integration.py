@@ -6,6 +6,7 @@ the sms-agent-worker run for real against it; Twilio and the agent are fakes.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import sys
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from dashboard_people import person
 from psycopg.rows import dict_row
 
 import rpt_agent.services as rpt_services
@@ -589,12 +591,11 @@ def test_every_sms_messages_insert_names_its_sender():
 
 def _live(db, monkeypatch):
     from rpt_agent.routes import sms_agent_test
-    from rpt_agent.security import DashboardActor
 
     monkeypatch.setenv("SMS_AGENT_TEST_ENABLED", "true")
     get_settings.cache_clear()
     sms_agent_test.rate_limiter.reset()
-    actor = DashboardActor(user_id="tester", email="", practice_id=db.practice_id)
+    actor = person("tester", practice_id=db.practice_id)
     return sms_agent_test, actor
 
 
@@ -669,7 +670,7 @@ def test_live_test_lead_refuses_real_leads_other_practices_and_replaced_leads(db
         with pytest.raises(HTTPException) as refused:
             call()
         assert refused.value.status_code == 404
-    other = types.SimpleNamespace(**{**vars(actor), "practice_id": actor.practice_id + 10_000})
+    other = dataclasses.replace(actor, practice_id=actor.practice_id + 10_000)
     test_lead = db.lead(db.phone())
     with pytest.raises(HTTPException) as refused:
         routes.sms_agent_live_chat(test_lead, other)

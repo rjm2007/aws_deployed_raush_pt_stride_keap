@@ -30,6 +30,8 @@ every migration also applies to plain Postgres (003's Supabase-role revoke only 
 - `booking_locations`, `case_types`, `clinicians`, `clinician_assignments`, `availability_slots`,
   `availability_sync_state`, `slot_offers`, `slot_holds` — voice-agent booking engine (migration 033,
   `docs/BOOKING_ENGINE.md`). Demo data: `dev/booking_demo_seed.sql` via `rpt booking-demo-seed`.
+- `staff_users`, `staff_user_offices`, `staff_user_services` (062) — who may open the dashboard, with which role,
+  offices and services. People are added on the Team page or with `rpt staff-add`, never in a migration.
 - `lead_message_overrides` and lead-scoped `cadence_versions` — legacy personalization, no longer written.
 
 ## Rules

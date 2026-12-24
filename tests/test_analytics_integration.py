@@ -7,13 +7,14 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from dashboard_people import person
 from psycopg.rows import dict_row
 
 from rpt_agent.routes import dashboard
-from rpt_agent.security import DashboardActor
 from rpt_agent.services.analytics import load_analytics
 from rpt_agent.services.lead_review import FRONT_DESK_REASON
 from rpt_agent.services.review import REPLACED_REASON
+from rpt_agent.services.staff_access import FULL_ACCESS
 
 pytestmark = pytest.mark.integration
 
@@ -44,7 +45,7 @@ def _lead(db, practice, location, created, status="new", reason=None, review=Fal
 def test_snapshot_totals_and_timings_by_office(clinic):
     db, practice = clinic
     pid, midnight = practice["id"], practice["midnight"]
-    actor = DashboardActor("test", "", practice_id=pid)
+    actor = person("test", practice_id=pid)
     start = midnight - timedelta(days=15)
     a = _lead(db, pid, "Dana Point", start, "booked", review=True)
     b = _lead(db, pid, "Dana Point", start, "booked")
@@ -146,12 +147,12 @@ def test_closed_reasons_and_unlinked_messages(clinic):
         _lead(db, practice["id"], "Dana Point", practice["midnight"], status, reason)
     _lead(db, practice["id"], "Mission Viejo", practice["midnight"], "do_not_contact")
     _lead(db, practice["id"], "Dana Point", practice["midnight"], "declined", review=True)
-    before = load_analytics(db)
+    before = load_analytics(db, scope=FULL_ACCESS)
     db.execute(
         "insert into sms_messages(direction,body,occurred_at,delivery_status) "
         "values('outbound','',now(),'sent')"
     )
-    report = load_analytics(db)
+    report = load_analytics(db, scope=FULL_ACCESS)
     missing = report["metrics_by_location"]["No location"]
     assert missing["messages_sent"] == before["metrics_by_location"].get("No location", {}).get(
         "messages_sent", 0
@@ -175,7 +176,7 @@ def test_zero_delay_and_booking_without_history(clinic):
         "insert into outreach_events(lead_id,channel,status,executed_at) values(%s,'call','attempted',%s)",
         (lead, start),
     )
-    office = load_analytics(db)["metrics_by_location"]["Dana Point"]
+    office = load_analytics(db, scope=FULL_ACCESS)["metrics_by_location"]["Dana Point"]
     assert office["median_minutes_to_first_contact"] == 0
     assert office["median_days_to_booked"] == 0.25
     assert office["messages_delivery_rate"] is None

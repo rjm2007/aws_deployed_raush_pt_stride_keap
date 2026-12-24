@@ -300,12 +300,14 @@ def sms_agent_test_options(actor: Actor):
         # Postgres refuses any write in this transaction, so the "writes nothing" promise holds.
         conn.execute("set transaction read only")
         clinics = conn.execute(
-            "select name from booking_locations where practice_id=%s and is_active order by name",
+            "select name from booking_locations where practice_id=%s and is_active and "
+            + actor.scope.office("booking_locations.id") + " order by name",
             (actor.practice_id,),
         ).fetchall()
         services = conn.execute(
-            "select name, is_default from case_types where practice_id=%s and is_active "
-            "order by is_default desc, name",
+            "select name, is_default from case_types where practice_id=%s and is_active and "
+            + actor.scope.service("case_types.id") +
+            " order by is_default desc, name",
             (actor.practice_id,),
         ).fetchall()
     models = allowed_models()
@@ -352,7 +354,7 @@ def sms_agent_test_reply(payload: ReplyRequest, actor: Actor):
         history.append(agent.Turn(role="patient", text=payload.message, at=None))
         prior = [action.for_agent() for action in payload.prior_actions]
         reply = agent.reply_sandbox(setup=setup, history=history, settings=settings,
-                                    prior_actions=prior)
+                                    prior_actions=prior, scope=actor.scope)
     except HTTPException:
         raise
     except ImportError as exc:
@@ -397,7 +399,7 @@ class LiveTextRequest(BaseModel):
 
 
 def _live_lead(conn, actor: DashboardActor, lead_id: str) -> dict:
-    lead = sms_live_test.test_lead(conn, actor.practice_id, lead_id)
+    lead = sms_live_test.test_lead(conn, actor.practice_id, lead_id, scope=actor.scope)
     if not lead:
         # Only test leads: a real patient's chat is never played from here.
         raise HTTPException(status_code=404, detail="Test lead not found.")
@@ -409,7 +411,7 @@ def sms_agent_live_leads(actor: Actor):
     _require_enabled()
     with transaction() as conn:
         conn.execute("set transaction read only")
-        rows = sms_live_test.test_leads(conn, actor.practice_id)
+        rows = sms_live_test.test_leads(conn, actor.practice_id, scope=actor.scope)
     return {"leads": [
         {"id": str(row["id"]), "name": row["full_name"], "phone_last4": row["phone_last4"],
          "status": row["status"], "status_label": _STATUS_LABELS.get(row["status"], row["status"]),

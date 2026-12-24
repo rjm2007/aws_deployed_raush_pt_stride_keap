@@ -68,7 +68,7 @@ def _safe_error(status_code: int) -> str:
         401: "Authentication failed. Check DASHBOARD_API_TOKEN.",
         403: "Patient context is blocked until ASSISTANT_PHI_APPROVED is enabled.",
         429: "The assistant request limit was reached; wait one minute and retry.",
-        404: "One or more loaded leads no longer exist.",
+        404: "One or more loaded leads no longer exist, or are at another office.",
         422: "The request was rejected. Check lead IDs and message limits.",
         502: "The assistant is temporarily unavailable.",
         503: "The assistant is disabled or incompletely configured.",
@@ -127,8 +127,7 @@ def run_terminal(
     *,
     api_url: str | None = None,
     initial_leads: list[str] | None = None,
-    user_id: str = "terminal-agent",
-    display_name: str = "Terminal Agent",
+    login_id: str,
 ) -> None:
     if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -142,16 +141,20 @@ def run_terminal(
         handled, _, message = handle_command(f"/add {value}", lead_ids, messages)
         if handled and not message.startswith("Loaded"):
             raise ValueError(message)
-    endpoint = f"{(api_url or settings.api_base_url).rstrip('/')}/api/v1/dashboard/assistant/stream"
-    headers = {
-        "X-Dashboard-Token": settings.dashboard_api_token,
-        "X-Dashboard-User-ID": user_id,
-        "X-Dashboard-User-Name": display_name,
-        "X-Dashboard-User-Role": "employee",
-    }
+    base = f"{(api_url or settings.api_base_url).rstrip('/')}/api/v1/dashboard"
+    endpoint = f"{base}/assistant/stream"
+    headers = {"X-Dashboard-Token": settings.dashboard_api_token}
     print("RPT lead-scoped agent. Use /help for commands.")
     timeout = min(65.0, max(20.0, settings.request_timeout_seconds + 5))
     with httpx.Client(timeout=timeout) as client:
+        # As the dashboard server does after a password: which team member is this? The API then
+        # limits the assistant to that person's offices.
+        found = client.post(f"{base}/session/password", headers=headers, json={"login_id": login_id})
+        if not found.is_success:
+            print("This login ID is not an active team member, or the backend refused the request.")
+            return
+        headers["X-Dashboard-User-ID"] = str(found.json()["staff_id"])
+        headers["X-Dashboard-Session-Version"] = str(found.json()["session_version"])
         while True:
             try:
                 line = input("agent> ").strip()

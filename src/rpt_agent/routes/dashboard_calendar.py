@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..db import transaction
 from ..observability import WorkflowTrace
 from ..services import appointment_views, slot_booking
+from ..services.staff_access import can_see_lead
 from .dashboard import Actor, _audit
 
 router = APIRouter(prefix="/api/v1/dashboard", tags=["dashboard"])
@@ -44,6 +45,11 @@ def calendar_record(row, *, imported=False):
 @router.get("/appointment-calendar")
 def appointment_calendar(actor: Actor, start: date, end: date, lead_id: UUID | None = None):
     with transaction() as conn:
+        # Another office's lead: an empty calendar, like a lead that does not exist.
+        if lead_id and not can_see_lead(conn, actor.scope, lead_id):
+            lead_ids: list | None = []
+        else:
+            lead_ids = [lead_id] if lead_id else None
         settings = conn.execute(
             "select ps.stride_booking_enabled,ps.business_hours from practice_settings ps "
             "where ps.practice_id=%s", (actor.practice_id,),
@@ -52,8 +58,8 @@ def appointment_calendar(actor: Actor, start: date, end: date, lead_id: UUID | N
         lower, upper = calendar_window(start, end, timezone)
         tables = appointment_views.optional_tables(conn)
         records, truncated = appointment_views.load_records(
-            conn, actor.practice_id, lower=lower, upper=upper,
-            lead_ids=[lead_id] if lead_id else None, limit=MAX_RECORDS,
+            conn, actor.practice_id, scope=actor.scope, lower=lower, upper=upper,
+            lead_ids=lead_ids, limit=MAX_RECORDS,
         )
         practitioners = []
         if tables["booking"]:
@@ -67,7 +73,8 @@ def appointment_calendar(actor: Actor, start: date, end: date, lead_id: UUID | N
                 "from clinicians c join clinician_assignments ca on ca.clinician_id=c.id "
                 "join booking_locations bl on bl.id=ca.booking_location_id "
                 "where c.practice_id=%s and bl.practice_id=%s "
-                "and c.is_active and ca.is_active and bl.is_active order by c.display_name,bl.name",
+                "and c.is_active and ca.is_active and bl.is_active "
+                f"and {actor.scope.office('bl.id')} and {actor.scope.service('ca.case_type_id')} order by c.display_name,bl.name",
                 (actor.practice_id, actor.practice_id),
             ).fetchall()
         resources = {(str(p["id"]), p["location"]): {
@@ -78,9 +85,9 @@ def appointment_calendar(actor: Actor, start: date, end: date, lead_id: UUID | N
                 "id": r["practitioner_id"], "name": r["practitioner_name"],
                 "location": r["location"], "role": r["clinician"]["role"],
             })
-        # Open slots from Stride's availability cache (whole clinic, never lead-filtered).
+        # Open slots from Stride's availability cache (the viewer's clinics, never lead-filtered).
         slots = appointment_views.open_slots(conn, actor.practice_id, lower, upper, timezone,
-                                             datetime.now(UTC))
+                                             datetime.now(UTC), scope=actor.scope)
         last_import = None
         if tables["imports"]:
             last_import = conn.execute(
@@ -101,7 +108,8 @@ def appointment_approvals(actor: Actor):
     """Visits we booked that Stride's export has not shown yet: waiting for the front desk
     to approve them in Stride (Elliot books as pending). Upcoming first, then past ones."""
     with transaction() as conn:
-        records, truncated = appointment_views.waiting_records(conn, actor.practice_id, datetime.now(UTC))
+        records, truncated = appointment_views.waiting_records(
+            conn, actor.practice_id, datetime.now(UTC), scope=actor.scope)
         last_import = None
         if appointment_views.optional_tables(conn)["imports"]:
             last_import = conn.execute(
@@ -115,12 +123,21 @@ def appointment_approvals(actor: Actor):
 def _staff_lead(conn, actor, lead_id):
     lead = conn.execute(
         "select id,first_name,last_name,date_of_birth,email,status,call_opt_out,sms_opt_out,"
-        "needs_review,phone_e164 from leads where id=%s and practice_id=%s",
+        "needs_review,phone_e164 from leads where id=%s and practice_id=%s and "
+        + actor.scope.leads("leads"),
         (lead_id, actor.practice_id),
     ).fetchone()
     if not lead:
         raise HTTPException(404, "Lead not found.")
     return lead
+
+
+def _refuse_other_service(actor, context) -> None:
+    """A lead whose case names no service is open to everyone at the office, but is booked as the
+    practice's default service: only someone with that service may."""
+    if not actor.scope.has_service(context.case_type["id"]):
+        raise HTTPException(409, f"This would be booked as {context.case_type['name']}, "
+                                 "which is not one of your services.")
 
 
 @router.get("/appointment-slots")
@@ -136,6 +153,7 @@ def appointment_slots(
             raise HTTPException(409, "This lead's location and case need booking configuration.") from None
         if not context.booking_enabled:
             raise HTTPException(409, "New bookings are currently switched off for this practice.")
+        _refuse_other_service(actor, context)
         clinicians = [c["id"] for c in context.clinicians
                       if practitioner_id is None or c["stride_user_id"] == practitioner_id]
         if not clinicians:
@@ -175,10 +193,16 @@ def create_calendar_appointment(payload: CalendarBooking, actor: Actor):
         slot = conn.execute(
             "select s.local_date,s.local_time,s.start_utc,c.display_name from availability_slots s "
             "join clinicians c on c.id=s.clinician_id where s.id=%s and s.practice_id=%s "
-            "and s.status='open'", (payload.slot_id, actor.practice_id),
+            "and s.status='open' and " + actor.scope.slots("s"),
+            (payload.slot_id, actor.practice_id),
         ).fetchone()
         if not slot:
             raise HTTPException(409, "That appointment time is no longer available.")
+        if not actor.all_services:
+            try:
+                _refuse_other_service(actor, slot_booking.load_context(conn, str(payload.lead_id)))
+            except (ValueError, slot_booking.BookingToolError):
+                pass  # no single service or clinic to book: the booking engine refuses it below
         timezone = clinic_timezone(conn, actor.practice_id)
         _audit(conn, actor, actor.practice_id, "appointment.booking_requested", "lead",
                str(payload.lead_id), {"slot_id": payload.slot_id})

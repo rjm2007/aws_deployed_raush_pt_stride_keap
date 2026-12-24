@@ -129,6 +129,7 @@ async def dashboard_assistant(payload: AgentRequest, actor: Actor):
             [message.model_dump() for message in payload.messages],
             lead_ids,
             payload.current_path,
+            scope=actor.scope,
         )
         trace.complete(selected_lead_count=len(payload.lead_ids))
         return AgentResponse(answer=answer, trace_id=trace.trace_id)
@@ -171,6 +172,7 @@ async def stream_dashboard_assistant(payload: AgentRequest, actor: Actor):
             [message.model_dump() for message in payload.messages],
             lead_ids,
             payload.current_path,
+            scope=actor.scope,
         )
 
         async def events():

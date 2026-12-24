@@ -7,13 +7,14 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
+from psycopg.types.json import Jsonb
 
 from .agent.terminal import run_terminal
 from .config import get_settings
 from .db import transaction
 from .observability import WorkflowTrace, configure_logging
 from .providers import ProviderClients
-from .services import keap_desired, keap_oauth
+from .services import keap_desired, keap_oauth, staff
 from .services.delivery import process_pending_integrations
 from .sftp_fixtures import load_stride_fixtures
 from .worker import format_phone, materialize_cadence, run_tick
@@ -344,12 +345,89 @@ def sheet_lists(args) -> None:
     print(json.dumps(lists.run(get_settings(), dry_run=args.dry_run, force=args.force), indent=2))
 
 
+def staff_add(args: argparse.Namespace) -> None:
+    """Add a team member from the server, or give an existing one this role, offices and access
+    again. This is how the first admin gets in, and the way back when no admin can sign in."""
+    role = {"admin": staff.ADMIN_ROLE, "staff": staff.STAFF_ROLE}[args.role]
+    all_offices = args.all_offices or role == staff.ADMIN_ROLE
+    email, login_id = staff.clean_email(args.email), (args.login_id or "").strip().lower() or None
+    if not email and not login_id:
+        raise SystemExit("give --login-id (password sign-in), --email (Google sign-in) or both")
+    with transaction() as conn:
+        practice = conn.execute("select id from practices where slug='rausch-pt'").fetchone()
+        if not practice:
+            raise SystemExit("run `rpt seed` first")
+        practice_id = practice["id"]
+        known = {office["name"].strip().lower(): office["id"] for office in staff.offices(conn, practice_id)}
+        missing = [name for name in args.office if name.strip().lower() not in known]
+        if missing:
+            raise SystemExit(f"unknown office; the offices are: {', '.join(sorted(known))}")
+        office_ids = [known[name.strip().lower()] for name in args.office]
+        known = {row["name"].strip().lower(): row["id"] for row in staff.services(conn, practice_id)}
+        if any(name.strip().lower() not in known for name in args.service):
+            raise SystemExit(f"unknown service; the services are: {', '.join(sorted(known))}")
+        service_ids = [known[name.strip().lower()] for name in args.service]
+        all_services = not service_ids
+        found = [row for row in staff.people(conn, practice_id)
+                 if (email and row["email"] == email) or (login_id and row["login_id"] == login_id)]
+        if len(found) > 1:
+            raise SystemExit("this email and this login ID belong to two different people")
+        try:
+            if found:
+                changes = {"name": args.name, "role": role, "all_offices": all_offices,
+                           "office_ids": office_ids, "is_active": True,
+                           "all_services": all_services, "service_ids": service_ids,
+                           **({"email": email} if email else {})}
+                _, person = staff.change_person(conn, practice_id, found[0]["id"], changes,
+                                                actor_staff_id=None, from_server=True)
+                if login_id and person["login_id"] != login_id:
+                    conn.execute("update staff_users set login_id=%s where id=%s",
+                                 (login_id, person["id"]))
+            else:
+                person = staff.add_person(
+                    conn, practice_id, actor_staff_id=None, name=args.name, email=email, role=role,
+                    all_offices=all_offices, office_ids=office_ids, login_id=login_id,
+                    all_services=all_services, service_ids=service_ids, from_server=True)
+        except staff.StaffError as error:
+            raise SystemExit(error.detail) from None
+        conn.execute(
+            "insert into dashboard_audit_log(practice_id,actor_id,actor_email,actor_name,action,"
+            "entity_type,entity_id,metadata) values(%s,'server','server','Server command',%s,'staff',%s,%s)",
+            (practice_id, "staff.updated" if found else "staff.added", str(person["id"]),
+             Jsonb({"role": role, "all_offices": all_offices, "office_ids": office_ids,
+                    "all_services": all_services, "service_ids": service_ids})),
+        )
+    print(f"{'Updated' if found else 'Added'} team member {person['id']} ({args.role}).")
+
+
+def staff_list() -> None:
+    """The team, without names or full addresses (this output ends up in terminals and chats)."""
+    with transaction() as conn:
+        practice = conn.execute("select id from practices where slug='rausch-pt'").fetchone()
+        rows = staff.people(conn, practice["id"]) if practice else []
+        cases = {s["id"]: s["name"] for row in rows
+                 for s in staff.services(conn, practice["id"], also=tuple(row["service_ids"]))}
+        names = {o["id"]: o["name"] for o in staff.offices(conn, practice["id"])} if practice else {}
+    for row in rows:
+        email = f"{row['email'][:2]}…@{row['email'].split('@')[1]}" if row["email"] else "no email"
+        print("  ".join([
+            str(row["id"]), "admin" if row["role"] == staff.ADMIN_ROLE else "staff",
+            "active" if row["is_active"] else "off", email, f"login-id={row['login_id'] or '-'}",
+            "all offices" if row["all_offices"] else
+            ", ".join(names.get(i, "closed office") for i in row["office_ids"]),
+            "all services" if row["all_services"] else
+            "only " + (", ".join(cases[i] for i in row["service_ids"]) or "removed services"),
+            "google linked" if row["google_linked"] else "google not linked",
+        ]))
+
+
 def main() -> None:
     configure_logging("cli")
     parser = argparse.ArgumentParser(prog="rpt")
     subparsers = parser.add_subparsers(dest="command", required=True)
     for command in (
         "migrate", "verify", "seed", "demo", "fixtures", "tick", "booking-sync", "booking-demo-seed",
+        "staff-list",
     ):
         subparsers.add_parser(command)
     for command in ("keap-discover", "keap-retry-failed", "sheet-check"):
@@ -380,8 +458,18 @@ def main() -> None:
     agent = subparsers.add_parser("agent", help="open the lead-scoped terminal assistant")
     agent.add_argument("--api-url")
     agent.add_argument("--lead", action="append", default=[])
-    agent.add_argument("--user-id", default="terminal-agent")
-    agent.add_argument("--name", default="Terminal Agent")
+    agent.add_argument("--login-id", required=True,
+                       help="the team member asking (their password login ID); their offices apply")
+    member = subparsers.add_parser("staff-add",
+                                   help="add a team member, or give one access again (first admin)")
+    member.add_argument("--name", required=True)
+    member.add_argument("--role", choices=("admin", "staff"), required=True)
+    member.add_argument("--email", help="Google address that may sign in")
+    member.add_argument("--login-id", help="id in the dashboard's DASHBOARD_USERS_JSON")
+    member.add_argument("--all-offices", action="store_true")
+    member.add_argument("--office", action="append", default=[], help="repeat for several")
+    member.add_argument("--service", action="append", default=[],
+                        help="only this service (repeat for several); without it all services")
     args = parser.parse_args()
     commands = {
         "migrate": migrate,
@@ -405,9 +493,10 @@ def main() -> None:
         "agent": lambda: run_terminal(
             api_url=args.api_url,
             initial_leads=args.lead,
-            user_id=args.user_id,
-            display_name=args.name,
+            login_id=args.login_id,
         ),
+        "staff-add": lambda: staff_add(args),
+        "staff-list": staff_list,
     }
     commands[args.command]()
 

@@ -14,6 +14,7 @@ Needs TEST_DATABASE_URL (a disposable local database with the migrations applied
 from uuid import uuid4
 
 import pytest
+from dashboard_people import signed_in
 from fastapi.testclient import TestClient
 from psycopg.types.json import Jsonb
 from test_stride_import_integration import (  # noqa: F401 - the shared Stride fixture
@@ -36,8 +37,7 @@ from rpt_agent.services.lead_status import mark_booked
 
 pytestmark = pytest.mark.integration
 
-HEADERS = {"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "emma01",
-           "X-Dashboard-User-Name": "Emma", "X-Dashboard-User-Role": "employee"}
+HEADERS = signed_in("emma01", "Emma", "employee")
 STEPS = [(0, "call"), (0, "sms"), (2, "call"), (5, "sms")]
 
 

@@ -30,7 +30,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from .clinic_directory import not_offered_refusal
+from .clinic_directory import load_directory, not_offered_refusal
 from .lead_status import CASE_CHANGE_CODE, _practice_clock, clamp_to_business_hours, record_status
 from .review import (
     PAUSE_SKIP_REASON,
@@ -41,6 +41,7 @@ from .review import (
     skip_remaining_planned,
 )
 from .sheet_sync import enqueue_sheet_update
+from .staff_access import FULL_ACCESS, AccessScope
 
 # --- codes, groups, choices -----------------------------------------------------------------
 
@@ -1346,11 +1347,30 @@ def _refuse_new_pair_not_offered(conn, lead: dict, code: str, details: dict) -> 
         raise ReviewError(422, refused)
 
 
+def _refuse_out_of_reach(conn, lead: dict, code: str, details: dict, scope: AccessScope) -> None:
+    """"Use new location / case" moves the lead to that office or service: only for someone who may
+    see it there."""
+    if code not in ("location_changed", "case_changed") or not scope.limited:
+        return
+    directory = load_directory(conn, lead["practice_id"])
+    new_value = details.get("new_raw") or details.get("new_value")
+    if code == "case_changed":
+        if not scope.has_case(directory.case_services(new_value)):
+            raise ReviewError(403, "The new case is not one of your services. Someone with access to "
+                                   "every service has to move this lead.")
+        return
+    clinic = directory.clinic(new_value)
+    if not scope.has_office(clinic.id if clinic else None):
+        raise ReviewError(403, "The new location is not one of your offices. Someone with access to "
+                               "every office has to move this lead.")
+
+
 def resolve_review(
     conn, lead_id: str, choice: str, *, note: str | None, actor_id: str, actor_name: str,
-    now: datetime | None = None,
+    now: datetime | None = None, scope: AccessScope = FULL_ACCESS,
 ) -> dict[str, Any]:
-    """Apply one staff choice to a flagged lead. Any staff member or admin may do this."""
+    """Apply one staff choice to a flagged lead. Any staff member or admin may do this, within
+    their offices and services (`scope`; the caller has already checked the lead itself)."""
     now = now or datetime.now(UTC)
     lead = conn.execute(f"select {LEAD_COLUMNS} from leads where id=%s for update", (lead_id,)).fetchone()
     if not lead:
@@ -1374,6 +1394,7 @@ def resolve_review(
     if choice in KEEP_OLD_NAME and not details.get("new_name"):
         details = _legacy_sheet_name(conn, lead, rows[0])
     if choice in NEW_VALUE_CHOICES:
+        _refuse_out_of_reach(conn, lead, code, details, scope)
         _refuse_new_pair_not_offered(conn, lead, code, details)
     note = (note or "").strip()[:500] or None
     result: dict[str, Any] = {}

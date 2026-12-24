@@ -16,6 +16,7 @@ from ..config import Settings, get_settings
 from ..db import transaction
 from ..observability import redact
 from ..services import appointment_views
+from ..services.staff_access import FULL_ACCESS, AccessScope
 
 MAX_LEADS = 3
 # Booking fields the model may see: no ids, phone or patient details beyond the lead's own name.
@@ -169,20 +170,21 @@ def _bound_text(value: Any, remaining: int) -> tuple[Any, int, bool]:
 
 
 def load_lead_context(
-    lead_ids: list[str], *, phi_approved: bool
+    lead_ids: list[str], *, phi_approved: bool, scope: AccessScope
 ) -> list[dict[str, Any]]:
-    """Load only explicitly selected leads and a bounded amount of their related data."""
+    """Load only explicitly selected leads and a bounded amount of their related data. A lead
+    outside `scope` (the asker's offices) is refused like one that does not exist."""
     if not lead_ids:
         return []
     with transaction() as conn:
-        scope = _query(
+        selected = _query(
             conn,
-            "select l.id,l.is_test from leads l where l.id=any(%s::uuid[])",
+            "select l.id,l.is_test from leads l where l.id=any(%s::uuid[]) and " + scope.leads("l"),
             lead_ids,
         )
-        if len(scope) != len(lead_ids):
+        if len(selected) != len(lead_ids):
             raise LeadContextError("one or more selected leads were not found")
-        if any(not row["is_test"] for row in scope) and not phi_approved:
+        if any(not row["is_test"] for row in selected) and not phi_approved:
             raise PhiApprovalRequired("ASSISTANT_PHI_APPROVED is required for real-patient context")
         leads = _query(
             conn,
@@ -205,7 +207,9 @@ def load_lead_context(
         appointments = []
         for practice_id in {row["practice_id"] for row in leads}:
             records, _ = appointment_views.load_records(
-                conn, practice_id, lead_ids=[str(r["id"]) for r in leads if r["practice_id"] == practice_id],
+                # Every visit of a lead they may open, as on the lead's page.
+                conn, practice_id, scope=FULL_ACCESS,
+                lead_ids=[str(r["id"]) for r in leads if r["practice_id"] == practice_id],
             )
             appointments += [
                 {**{key: record[key] for key in _APPOINTMENT_FIELDS},
@@ -491,6 +495,7 @@ def _prepare_question(
     messages: list[dict[str, str]],
     lead_ids: list[str],
     current_path: str,
+    scope: AccessScope,
 ) -> tuple[Settings, list[dict[str, Any]], str | None]:
     settings = get_settings()
     if not settings.assistant_enabled:
@@ -525,7 +530,8 @@ def _prepare_question(
     contexts = (
         []
         if feature_question or not lead_ids
-        else load_lead_context(lead_ids, phi_approved=settings.assistant_phi_approved)
+        else load_lead_context(
+            lead_ids, phi_approved=settings.assistant_phi_approved, scope=scope)
     )
     clarification = ambiguity_clarification(latest_question, contexts)
     if clarification:
@@ -573,8 +579,10 @@ def stream_answer(
     messages: list[dict[str, str]],
     lead_ids: list[str],
     current_path: str,
+    *,
+    scope: AccessScope,
 ) -> AsyncIterator[str]:
-    settings, contexts, immediate = _prepare_question(messages, lead_ids, current_path)
+    settings, contexts, immediate = _prepare_question(messages, lead_ids, current_path, scope)
     if immediate is not None:
         async def fixed_answer() -> AsyncIterator[str]:
             yield immediate
@@ -587,8 +595,10 @@ async def answer_question(
     messages: list[dict[str, str]],
     lead_ids: list[str],
     current_path: str,
+    *,
+    scope: AccessScope,
 ) -> str:
-    settings, contexts, immediate = _prepare_question(messages, lead_ids, current_path)
+    settings, contexts, immediate = _prepare_question(messages, lead_ids, current_path, scope)
     if immediate is not None:
         return immediate
     return await _invoke_agent(settings, messages, contexts, current_path)

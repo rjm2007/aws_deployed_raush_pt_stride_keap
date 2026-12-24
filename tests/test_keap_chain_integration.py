@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 
 import psycopg
 import pytest
+from dashboard_people import signed_in
 from fake_keap import FakeKeap
 from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
@@ -191,9 +192,7 @@ def chain(request, monkeypatch, tmp_path):
     c.lead_data = lead_data
 
     def dashboard(lead_id):
-        response = c.http.get(f"/api/v1/dashboard/leads/{lead_id}", headers={
-            "X-Dashboard-Token": TOKEN, "X-Dashboard-User-ID": "chain-test",
-            "X-Dashboard-User-Name": "Chain", "X-Dashboard-User-Role": "super_admin"})
+        response = c.http.get(f"/api/v1/dashboard/leads/{lead_id}", headers=signed_in("chain-test", "Chain", "super_admin", token=TOKEN))
         assert response.status_code == 200, response.text
         return response.json()["lead"]
 
@@ -907,9 +906,7 @@ def _removes(chain):
 
 def _review(chain, lead_id, choice):
     response = chain.http.post(f"/api/v1/dashboard/review/{lead_id}/resolve", json={"choice": choice},
-                               headers={"X-Dashboard-Token": TOKEN, "X-Dashboard-User-ID": "chain-test",
-                                        "X-Dashboard-User-Name": "Chain",
-                                        "X-Dashboard-User-Role": "super_admin"})
+                               headers=signed_in("chain-test", "Chain", "super_admin", token=TOKEN))
     assert response.status_code == 200, response.text
 
 

@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     api_base_url: str = "http://localhost:8000"
     public_base_url: str = ""
     dashboard_api_token: str = ""
+    # Google sign-in: addresses at this domain must come from the clinic's own Google Workspace
+    # (the "hosted domain" of the sign-in), not a personal account on the same address.
+    staff_workspace_domain: str = "rauschpt.net"
     assistant_enabled: bool = False
     assistant_requests_per_minute: int = Field(default=10, ge=1, le=60)
     langsmith_tracing: bool = False

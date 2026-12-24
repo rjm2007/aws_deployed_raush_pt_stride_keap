@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
+from dashboard_people import signed_in
 from fastapi.testclient import TestClient
 
 import rpt_agent.routes.sms_agent_test as route
@@ -19,12 +20,7 @@ OPTIONS = "/api/v1/dashboard/sms-agent-test/options"
 
 
 def _headers(user="staff-1", role="employee"):
-    return {
-        "X-Dashboard-Token": "x" * 32,
-        "X-Dashboard-User-ID": user,
-        "X-Dashboard-User-Name": "Test%20Person",
-        "X-Dashboard-User-Role": role,
-    }
+    return signed_in(user, "Test Person", role)
 
 
 @dataclass
@@ -76,9 +72,10 @@ class FakeAgent:
         )
         self.raises = raises
 
-    def reply_sandbox(self, *, setup, history, settings=None, client=None, prior_actions=None):
+    def reply_sandbox(self, *, setup, history, settings=None, client=None, prior_actions=None,
+                      scope=None):
         self.calls.append({"setup": setup, "history": history, "settings": settings,
-                           "prior_actions": prior_actions})
+                           "prior_actions": prior_actions, "scope": scope})
         if self.raises:
             raise self.raises
         return self.reply

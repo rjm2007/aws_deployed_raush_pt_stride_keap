@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from dashboard_people import signed_in
 from fastapi.testclient import TestClient
 from test_sheet_direct_integration import env  # noqa: F401 - the shared Sheet fixture
 
@@ -34,8 +35,7 @@ from rpt_agent.services.stride_leads import flag_cancelled_bookings
 
 pytestmark = pytest.mark.integration
 
-HEADERS = {"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "emma01",
-           "X-Dashboard-User-Name": "Emma", "X-Dashboard-User-Role": "employee"}
+HEADERS = signed_in("emma01", "Emma", "employee")
 CHOICES = ["front_desk", "booked_by_front_desk", "continue"]
 LABELS = ["Front desk will handle", "Booked by front desk", "Continue cadence"]
 

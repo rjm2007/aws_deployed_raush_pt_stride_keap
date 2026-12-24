@@ -95,15 +95,29 @@ where p.id = ps.practice_id and p.slug = 'rausch-pt';
 
 ## Dashboard staff authentication
 
-Migration `031_dashboard_staff_and_activity.sql` adds text-based lead ownership plus employee name and lead
-attribution to the durable activity log. The frontend validates a signed employee session, then forwards the
-employee ID, display name, and role with the server-only `DASHBOARD_API_TOKEN`. The backend accepts identity
-headers only when that token is valid and repeats every role check.
+Staff live in `staff_users` (migration `062_staff_logins.sql`): role (Admin or Staff), offices, services and an
+on/off switch. The dashboard server proves who signed in (Google, or a password from its own
+`DASHBOARD_USERS_JSON` during the transition) and sends that person's id with the server-only
+`DASHBOARD_API_TOKEN`. The backend loads the person from the database on every request, so a change on the Team
+page counts on the next click. Admins manage people on the Team page.
 
-Users live only in the frontend host's server-side `DASHBOARD_USERS_JSON`; configure exactly one
-`super_admin`, set `DASHBOARD_SESSION_SECRET`, and redeploy the frontend when the roster changes. Employees
-can work every lead, including pause/resume and individual event rescheduling. Only the super admin can change global cadence/templates
-or permanently delete leads, cadence versions, and templates.
+- A person sees only leads whose location is one of their offices. A lead with no known office is for people
+  with all offices.
+- A person limited to services sees only leads whose case is one of them. An empty or unknown case is visible to
+  everybody in that office.
+- Someone else's lead answers 404, the same as a lead that does not exist.
+- Only an admin can change global cadence/templates or permanently delete leads, cadence versions and templates.
+
+Add the first admin on the server (the Team page needs an admin to open it):
+
+```bash
+rpt staff-add --name "First Admin" --role admin --email person@example.com   # signs in with Google
+rpt staff-add --name "First Admin" --role admin --login-id admin             # an id from DASHBOARD_USERS_JSON
+rpt staff-list
+```
+
+`STAFF_WORKSPACE_DOMAIN` (default `rauschpt.net`): addresses in this domain must sign in with an account the
+company's Google Workspace manages. Google keys belong to the dashboard, not to this backend.
 
 Dashboard lead creation always assigns ownership to the authenticated creator, ignoring client-supplied
 owner fields. Lead profile editing and personalized cadence/message endpoints have been removed. Future
@@ -149,7 +163,7 @@ For an authorized operator with server access, open the terminal client inside t
 
 ```powershell
 docker compose -f docker-compose.prod.yml exec api `
-  rpt agent --api-url http://localhost:8000
+  rpt agent --login-id admin --api-url http://localhost:8000
 ```
 
 The terminal uses `POST /api/v1/dashboard/assistant/stream` and prints redacted Server-Sent Event chunks as
@@ -226,6 +240,7 @@ Provider invoices remain the accounting source of truth because prices can settl
 ## Commands and verification
 
 - `rpt migrate`, `rpt verify`, `rpt seed` — database lifecycle.
+- `rpt staff-add`, `rpt staff-list` — first dashboard admin and who can sign in.
 - `rpt test-lead ...` — create a consented, accelerated synthetic lead.
 - `rpt tick` — run one worker tick for debugging.
 - `rpt demo` — fully mocked demo; intentionally refuses to run if any provider is real.

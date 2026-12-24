@@ -16,6 +16,7 @@ from .routes import (
     leads_router,
     n8n_router,
     sms_agent_test_router,
+    team_router,
     twilio_router,
     vapi_router,
 )
@@ -67,6 +68,7 @@ app.include_router(health_router)
 app.include_router(availability_router)
 app.include_router(booking_tools_router)
 app.include_router(dashboard_router)
+app.include_router(team_router)
 app.include_router(demo_form_router)
 app.include_router(dashboard_calendar_router)
 app.include_router(agent_router)

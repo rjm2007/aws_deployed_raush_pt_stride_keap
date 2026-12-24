@@ -24,6 +24,8 @@ from datetime import time as clock_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .staff_access import FEMALE_SQL_PATTERN, MALE_SQL_PATTERN, PELVIC_SQL_PATTERN, AccessScope
+
 # The refusal code for a clinic + service the clinic does not offer: Sheet Start / Restart, dashboard
 # lead, demo form lead (with describe_not_offered's sentence).
 CASE_NOT_OFFERED = "case_not_offered_at_location"
@@ -57,6 +59,7 @@ select
                    '[]'::json) from pairs) as pairs
 """
 
+__all__ = ["FEMALE_SQL_PATTERN", "MALE_SQL_PATTERN", "PELVIC_SQL_PATTERN"]  # re-exported
 DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 # One front desk clock value, "HH:MM" 24-hour (migration 060 checks the same pattern).
 CLOCK_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
@@ -73,9 +76,6 @@ log = logging.getLogger(__name__)
 PELVIC_PATTERN = re.compile(r"\bpelvic", re.IGNORECASE)
 FEMALE_PATTERN = re.compile(r"\b(female|woman|women|womens|lady|ladies)\b", re.IGNORECASE)
 MALE_PATTERN = re.compile(r"\b(male|man|men|mens)\b", re.IGNORECASE)
-PELVIC_SQL_PATTERN = r"\mpelvic"
-FEMALE_SQL_PATTERN = r"\m(female|woman|women|womens|lady|ladies)\M"
-MALE_SQL_PATTERN = r"\m(male|man|men|mens)\M"
 
 
 def is_pelvic(text: str | None) -> bool:
@@ -307,6 +307,12 @@ class Directory:
         partial.sort(key=lambda s: s.name.lower())
         return partial if len(partial) > 1 else []
 
+    def case_services(self, text: str | None) -> list[int]:
+        """The ids of the services a case names: one, several ("pelvic"), or none when it is empty or
+        names no service (never the default). Who may see the lead (staff_access.py)."""
+        named = self.service(text, spoken=True)
+        return [named.id] if named else [service.id for service in self.ambiguous(text)]
+
     def service_by_id(self, service_id: int) -> Service | None:
         return next((s for s in self.services if s.id == service_id), None)
 
@@ -385,18 +391,19 @@ class Directory:
         }
 
 
-def clinics_payload(directory: Directory) -> dict[str, Any]:
-    """GET /api/v1/dashboard/clinics."""
+def clinics_payload(directory: Directory, *, scope: AccessScope) -> dict[str, Any]:
+    """GET /api/v1/dashboard/clinics: the clinics and services the viewer may see."""
+    mine = {s.name for s in directory.services if scope.has_service(s.id)}
     return {
         "clinics": [{
             "id": c.id, "name": c.name, "is_default": c.is_default, "address": c.address,
             "phone": c.phone, "timezone": c.timezone,
-            "services": [{"id": s.id, "name": s.name} for s in c.services],
+            "services": [{"id": s.id, "name": s.name} for s in c.services if s.name in mine],
             "therapists": [{"id": t.id, "name": t.name, "credentials": t.credentials,
-                            "gender": t.gender, "services": list(t.services)}
-                           for t in c.therapists],
-        } for c in directory.clinics],
-        "services": [{"id": s.id, "name": s.name} for s in directory.services],
+                            "gender": t.gender, "services": [name for name in t.services if name in mine]}
+                           for t in c.therapists if mine.intersection(t.services)],
+        } for c in directory.clinics if scope.has_office(c.id)],
+        "services": [{"id": s.id, "name": s.name} for s in directory.services if s.name in mine],
     }
 
 

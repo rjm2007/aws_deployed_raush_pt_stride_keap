@@ -9,6 +9,7 @@ Needs TEST_DATABASE_URL (a disposable local database with the migrations applied
 """
 
 import pytest
+from dashboard_people import signed_in
 from fastapi.testclient import TestClient
 from test_sheet_direct_integration import _phone, env  # noqa: F401 - the shared Sheet fixture
 
@@ -17,8 +18,7 @@ from rpt_agent.config import get_settings
 
 pytestmark = pytest.mark.integration
 
-HEADERS = {"X-Dashboard-Token": "x" * 32, "X-Dashboard-User-ID": "emma01",
-           "X-Dashboard-User-Name": "Emma", "X-Dashboard-User-Role": "employee"}
+HEADERS = signed_in("emma01", "Emma", "employee")
 REPLACED_REASON = "replaced by a newer referral on this number"
 RESTARTED_REASON = "replaced: another lead with this phone was restarted"
 NEWER_ROW = "Closed: a newer row has this phone number"

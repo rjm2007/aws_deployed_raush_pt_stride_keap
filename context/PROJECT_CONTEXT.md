@@ -1,6 +1,6 @@
 # RPT Agent — Complete Project Context and Handoff
 
-Last updated 2026-12-22 (Asia/Kolkata)
+Last updated 2026-12-24 (Asia/Kolkata)
 
 This is the durable context file for future Codex, Claude, and human development sessions. Read this file
 before changing the project. Update it whenever a material decision, schema migration, integration contract,
@@ -764,7 +764,7 @@ Run the terminal-only lead assistant after configuring `MOONSHOT_API_KEY`; leave
 until real-patient use is formally approved:
 
 ```powershell
-rpt agent --api-url http://localhost:8000
+rpt agent --login-id admin --api-url http://localhost:8000
 ```
 
 Start the reserved ngrok domain:
@@ -837,10 +837,8 @@ npm.cmd run build
   enable real-patient export until contractual/privacy/security review is complete.
 - This workstation has a `MOONSHOT_API_KEY` only in the git-ignored environment. A no-lead dashboard-feature
   smoke test passed through terminal, FastAPI, LangChain streaming, and Kimi without sending patient context.
-- Assistant request limiting is correctly serialized per claimed actor, but dashboard authentication still
-  uses one shared token and trusts caller-supplied actor headers. A token holder can claim another actor and
-  bypass per-actor limits/audit attribution; bind actor identity to the authenticated session before broad
-  multi-operator production use.
+- Since migration 062 the actor is loaded from `staff_users` on every request. The dashboard server still vouches
+  for who signed in with one shared token, so `DASHBOARD_API_TOKEN` must stay on the two servers only.
 - A canceled terminal stream now exits cleanly, but the already-started upstream Kimi request may continue
   until its HTTP attempt settles. Treat cancellation as a UI/history action, not a guaranteed cost cancel.
 - Selected-lead context currently loads six related datasets before streaming. The tested synthetic record
@@ -3430,3 +3428,17 @@ Independent reviewer and breaker (24 voice + 24 SMS chats) found, fixed here:
   `tests/test_dashboard.py` and added frontend `app/dashboard-data.test.ts`. Verified the sums
   across offices, midnight in the practice time zone, null versus zero and the rendered Analytics
   page with synthetic data for All Locations, Dana Point and an empty office. No deployment.
+
+### 2026-12-24 — Staff logins limited by office and service (built and tested locally)
+
+- Migration `062_staff_logins.sql`: `staff_users`, `staff_user_offices`, `staff_user_services`. No people in it.
+- `services/staff_access.py` is the one office + service rule; every dashboard list, count, lead page, write,
+  calendar, analytics, Stride patient and assistant query uses it. `access_rules.py` names the rule of every
+  dashboard route and a route without one is refused.
+- `security.py` loads the person from the database on each request (role, offices, services, on/off, session
+  version). `X-Dashboard-User-Name` and `X-Dashboard-User-Role` are no longer read.
+- `routes/team.py`: sign-in checks for the dashboard server, `/me`, and the admin-only Team page API. Changes run
+  one at a time under an advisory lock, so the last admin cannot be lost. All are in `dashboard_audit_log`.
+- `rpt staff-add` / `rpt staff-list` add the first admin; `rpt agent` now needs `--login-id`.
+- Deploy with the dashboard in one go (`rpt migrate`, `rpt staff-add`, backend, dashboard): the old dashboard
+  cannot talk to this backend. No deployment yet.
