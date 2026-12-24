@@ -29,6 +29,7 @@ from rpt_agent.services.clinic_directory import load_directory
 from rpt_agent.services.staff_access import (
     FULL_ACCESS,
     AccessScope,
+    can_see_lead,
     clinic_named_sql,
     services_named_sql,
 )
@@ -358,21 +359,70 @@ def test_a_switched_off_service_does_not_open_the_others(service_world):  # noqa
     assert "PT" not in seen and "PM" not in seen and EVERYONE <= seen
 
 
-CASE_TEXTS = [None, "", " ", "Physical Therapy", " physical therapy ", "Therapy", "Ortho", "ORTHO", "knee", "pelvic",
+CASES_WITH_A_SERVICE = ("PT", "PF", "PM")
+DEMO_ALIASES = {  # as in supabase/dev/demo_rausch_services_2026-11-27.sql: "general" pelvic words on one service
+    "PT": ["physical therapy", "initial evaluation", "pt evaluation", "ortho", "pt", "general pt"],
+    "PM": ["physical therapy - pelvic", "pelvic", "pelvic floor", "pelvic health", "male pelvic",
+           "men's pelvic health", "pelvic health male"],
+    "PF": ["female pelvic", "women's pelvic health", "womens health", "pelvic health female"],
+}
+
+
+@pytest.fixture
+def named(service_world):  # noqa: F811
+    """The services under the demo's real names and aliases."""
+    for key, aliases in DEMO_ALIASES.items():
+        name = "Physical Therapy Evaluation" if key == "PT" else CASES[key]
+        service_world.db.execute("update case_types set name=%s,aliases=%s where name=%s",
+                                 (name, aliases, CASES[key]))
+    return service_world
+
+
+@pytest.mark.parametrize("case,sees", [
+    # Pelvic without a gender: whoever has either pelvic service, wherever the alias sits.
+    *[(case, {"PF", "PM"}) for case in ("Physical Therapy - Pelvic", "pelvic", "Pelvic Floor", "pelvic health",
+                                        "Pelvic PT", "pelvic evaluation", "Pelvic health evaluation")],
+    *[(case, {"PF"}) for case in ("female pelvic", "Women's pelvic health", "womens health", "pelvic for women")],
+    *[(case, {"PM"}) for case in ("male pelvic", "Pelvic Health Male", "mens pelvic floor")],
+    *[(case, {"PT"}) for case in ("PT", "ortho", "Physical Therapy", "physical therapy eval", "Physical")],
+    # No service really named: everybody at the office, or nobody would look after the patient.
+    *[(case, {"PT", "PF", "PM"}) for case in ("-", ".", "health", "Evaluation", "eval", "therapy", "e", "n/a", "tbd",
+                                              "male", "female", "knee", "new patient", "hip / pelvis")],
+])
+def test_who_sees_which_case(named, case, sees):
+    lead = named.ids["PT"].lead
+    named.db.execute("update leads set lead_type=%s where id=%s", (case, lead))
+    for key in CASES_WITH_A_SERVICE:
+        status = named.call(named.who("DP", services=[key]), "GET", f"leads/{lead}").status_code
+        assert status == (200 if key in sees else 404), key
+
+
+CASE_TEXTS = ["-", ".", "health", "eval", "PT", "Physical Therapy - Pelvic", "pelvic pt", "physical therapy eval",
+              "physical", "massage", "women's pelvic health", "womens health", "mens", "-- /", "therapy evaluation",
+              None, "", " ", "Physical Therapy", " physical therapy ", "Therapy", "Ortho", "ORTHO", "knee", "pelvic",
               "Pelvic floor", "pelvis", "female pelvic", "male pelvic floor", "pelvic for women", "Pelvic male female",
               "Pelvic Health Evaluation", "pelvic health evaluation - female", "evaluation", "Male", "50%", "a_b", "e"]
 
 
+def test_the_sql_services_of_a_case_are_the_directorys_with_the_demos_names(named):
+    _same_services(named)
+
+
 @pytest.mark.parametrize("pelvic_active", [True, False])
 def test_the_sql_services_of_a_case_are_the_directorys(service_world, pelvic_active):  # noqa: F811
-    db, practice = service_world.db, service_world.ids["practice"]
+    db = service_world.db
     db.execute("update case_types set aliases=array['Ortho','Sports Rehab'] where name='Physical Therapy'")
     db.execute("update case_types set is_active=%s where name=%s", (pelvic_active, CASES["PM"]))
+    _same_services(service_world)
+
+
+def _same_services(world):  # noqa: F811
+    db, practice = world.db, world.ids["practice"]
     directory = load_directory(db, practice)
     for text in CASE_TEXTS:
         row = db.execute("select " + services_named_sql("x.p", "x.t") + " as ids "
                          "from (select %s::bigint as p,%s::text as t) x", (practice, text)).fetchone()
-        assert sorted(row["ids"]) == sorted(directory.case_services(text)), repr(text)
+        assert sorted(row["ids"]) == sorted(directory.access_services(text)), repr(text)
 
 
 def _case_for_the_rest(world):  # noqa: F811
@@ -493,6 +543,25 @@ def test_a_visit_belongs_to_the_clinic_it_is_at(world):  # noqa: F811
     assert world.call(world.who("LN"), "GET", f"leads/{ln.booked}").json()["booking"]["location"] == "Dana Point"
 
 
+def test_a_lead_you_may_open_shows_all_its_visits_the_calendar_only_yours(service_world):  # noqa: F811
+    """Owner, 2026-12-24: the front desk must not book a patient twice, so an open lead's page also
+    shows its visit for a service the person does not have. The calendar still hides it."""
+    lead, services = service_world.ids["PT"], service_world.ids["services"]
+    service_world.db.execute("update appointments set case_type_id=%s where id=%s",
+                             (services[CASES["PF"]], lead.booking))
+
+    def on_calendar(headers):
+        body = service_world.call(headers, "GET", "appointment-calendar", params=CALENDAR).json()
+        return any(MARKS["PT"] in v["full_name"] and v["id"] == f"booking:{lead.booking}" for v in body["appointments"])
+
+    therapy, pelvic = (service_world.who("DP", services=[key]) for key in ("PT", "PF"))
+    page = service_world.call(therapy, "GET", f"leads/{lead.booked}")
+    assert page.status_code == 200 and page.json()["booking"]["case_title"] == CASES["PF"], page.text
+    assert [visit["id"] for visit in page.json()["appointments"]] == [lead.booking]
+    assert not on_calendar(therapy) and on_calendar(pelvic)
+    assert service_world.call(pelvic, "GET", f"leads/{lead.booked}").status_code == 404
+
+
 def test_a_calendar_asked_for_another_offices_lead_is_empty(world):  # noqa: F811
     params = {**CALENDAR, "lead_id": str(world.ids["MV"].booked)}
     body = world.call(world.who("DP"), "GET", "appointment-calendar", params=params).json()
@@ -500,18 +569,82 @@ def test_a_calendar_asked_for_another_offices_lead_is_empty(world):  # noqa: F81
     assert len(world.call(world.who("ALL"), "GET", "appointment-calendar", params=params).json()["appointments"]) == 1
 
 
-def test_stride_visits_use_the_stride_location_first(world):  # noqa: F811
-    """Production's clinics have a Stride location each: its id decides, whatever the name says."""
+def test_a_stride_visit_is_where_its_location_name_says_then_its_id(world):  # noqa: F811
+    """Production's clinics have a Stride location each, so a name we do not know is no problem."""
     for key, stride_location in (("LN", 41), ("DP", 42), ("MV", 43)):
         world.db.execute("update booking_locations set stride_location_id=%s where id=%s",
                          (stride_location, world.ids[key].office_id))
-    world.db.execute("update stride_appointments set location_id=43,location_name='Dana Point' "
+    world.db.execute("update stride_appointments set location_id=43,location_name='Somewhere new' "
                      "where stride_id=801")
     body = world.call(world.who("DP"), "GET", "appointment-calendar", params=CALENDAR).text
     assert "stride:801" not in body
     assert "stride:801" in world.call(world.who("MV"), "GET", "appointment-calendar", params=CALENDAR).text
     assert world.call(world.who("DP"), "GET", "stride-patients/701").status_code == 404
     assert world.call(world.who("MV"), "GET", "stride-patients/701").status_code == 200
+    world.db.execute("update stride_appointments set location_name='Rausch PT - Dana Point' where stride_id=801")
+    assert world.call(world.who("DP"), "GET", "stride-patients/701").status_code == 200
+    assert world.call(world.who("MV"), "GET", "stride-patients/701").status_code == 404
+
+
+def test_closing_offices_does_not_hand_their_visits_to_the_last_one(world):  # noqa: F811
+    """The demo's three clinics share one Stride location id."""
+    db, no_office = world.db, world.ids["NO"]
+    db.execute("update booking_locations set is_active=false where id=any(%s)",
+               ([world.ids["LN"].office_id, world.ids["MV"].office_id],))
+    # Stride's own name for the shared place says nothing about which clinic.
+    db.execute("insert into stride_appointments(practice_id,stride_id,patient_stride_id,start_utc,status,"
+               "location_id,location_name) select practice_id,890,stride_id,now()+interval '2 days','Unmarked',"
+               "3170,'Fulton PT' from stride_patients where stride_id=703")
+    db.execute("update appointments set location_id=3170,booking_location_id=null where id=%s", (no_office.booking,))
+    who = world.who("DP")
+    for path, params in LISTS.items():
+        assert marks_in(world.call(who, "GET", path, params=params or None).text) <= {"DP"}, path
+    for stride_id in (700, 702, 703):
+        assert world.call(who, "GET", f"stride-patients/{stride_id}").status_code == 404
+    everyone = world.call(world.who("ALL"), "GET", "appointment-calendar", params=CALENDAR).json()["appointments"]
+    by_id = {visit["id"]: visit["location"] for visit in everyone}
+    assert by_id["stride:890"] == "Fulton PT"  # not labelled as the last clinic either
+    assert set(marks_in(json.dumps(everyone))) == set(OFFICES)
+
+
+def test_the_location_filter_does_not_tell_of_visits_elsewhere(world):  # noqa: F811
+    world.db.execute(
+        "insert into stride_appointments(practice_id,stride_id,patient_stride_id,start_utc,status,"
+        "location_id,location_name) values(%s,899,701,now(),'Unmarked',3170,'Rausch PT - Mission Viejo')",
+        (world.ids["practice"],))
+    asked = "lead-list?source=stride&location=Mission Viejo"
+    assert "stride-701" in world.call(world.who("ALL"), "GET", asked).text
+    assert world.call(world.who("DP"), "GET", asked).json()["rows"] == []
+
+
+def test_a_visits_label_never_tells_a_hidden_leads_case(world):  # noqa: F811
+    ln, dp = world.ids["LN"], world.ids["DP"]
+    world.db.execute("update leads set lead_type='Secret case' where id=any(%s)", ([ln.booked, ln.lead],))
+    world.db.execute("update appointments set booking_location_id=%s,case_type_id=null where id=%s",
+                     (dp.office_id, ln.booking))
+    world.db.execute("update stride_patients set lead_id=%s where stride_id=701", (ln.lead,))
+    seen = world.call(world.who("DP"), "GET", "appointment-calendar", params=CALENDAR)
+    assert MARKS["LN"] in seen.text and "stride:801" in seen.text and "Secret" not in seen.text
+    assert "Secret" in world.call(world.who("ALL"), "GET", "appointment-calendar", params=CALENDAR).text
+
+
+def test_can_see_lead_finds_the_row_by_its_key(world):  # noqa: F811
+    asked = []
+
+    class Conn:
+        def execute(self, sql, params):
+            asked.append((sql, params))
+            return world.db.execute(sql, params)
+
+    scope = AccessScope(office_ids=(world.ids["DP"].office_id,), all_services=True)
+    assert can_see_lead(Conn(), scope, world.ids["DP"].lead)
+    assert can_see_lead(Conn(), scope, str(world.ids["DP"].lead))
+    assert not can_see_lead(Conn(), scope, world.ids["MV"].lead)
+    assert not can_see_lead(Conn(), scope, "not-a-lead")
+    with world.db.transaction():
+        world.db.execute("set local enable_seqscan=off")
+        plan = str(world.db.execute("explain " + asked[0][0], asked[0][1]).fetchall())
+    assert "using leads_pkey" in plan
 
 
 def test_a_stride_patient_of_two_offices_shows_each_only_its_own_visits(world):  # noqa: F811

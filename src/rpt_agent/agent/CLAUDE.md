@@ -13,7 +13,7 @@ Answers staff questions about up to a few selected leads. It has no write or pro
 - Disabled unless `ASSISTANT_ENABLED=true`. In a deployed `APP_ENV`, readiness fails until `ASSISTANT_PHI_APPROVED=true` and
   `ASSISTANT_PHI_APPROVAL_REFERENCE` are set. Do not set these just to pass readiness; they record a real vendor
   approval for patient data.
-- Leads the signed-in person may not see are "not found" here too: `actor.access` goes into the lead queries, never
+- Leads the signed-in person may not see are "not found" here too: `actor.scope` goes into the lead queries, never
   into the prompt.
 - Only explicitly selected, redacted lead fields may be sent to the model. Keep redaction in `service.py`
   when adding context fields.

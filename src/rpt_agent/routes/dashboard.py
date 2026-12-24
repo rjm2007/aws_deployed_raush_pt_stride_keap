@@ -1059,7 +1059,7 @@ def create_dashboard_lead(payload: LeadCreate, actor: Actor):
             if not clinic or not actor.scope.has_office(clinic.id):
                 raise HTTPException(status_code=422, detail="location is not one of our clinics"
                                     if actor.all_offices else "location is not one of your offices")
-            if not actor.scope.has_case(directory.case_services(payload.lead_type)):
+            if not actor.scope.has_case(directory.access_services(payload.lead_type)):
                 raise HTTPException(status_code=422, detail="this case is not one of your services")
             refused = directory.not_offered(clinic.name, payload.lead_type)
             if refused:

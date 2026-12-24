@@ -24,7 +24,13 @@ from datetime import time as clock_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .staff_access import FEMALE_SQL_PATTERN, MALE_SQL_PATTERN, PELVIC_SQL_PATTERN, AccessScope
+from .staff_access import (
+    FEMALE_SQL_PATTERN,
+    MALE_SQL_PATTERN,
+    PELVIC_SQL_PATTERN,
+    VAGUE_WORDS,
+    AccessScope,
+)
 
 # The refusal code for a clinic + service the clinic does not offer: Sheet Start / Restart, dashboard
 # lead, demo form lead (with describe_not_offered's sentence).
@@ -307,11 +313,28 @@ class Directory:
         partial.sort(key=lambda s: s.name.lower())
         return partial if len(partial) > 1 else []
 
-    def case_services(self, text: str | None) -> list[int]:
-        """The ids of the services a case names: one, several ("pelvic"), or none when it is empty or
-        names no service (never the default). Who may see the lead (staff_access.py)."""
-        named = self.service(text, spoken=True)
-        return [named.id] if named else [service.id for service in self.ambiguous(text)]
+    def access_services(self, text: str | None) -> list[int]:
+        """The ids of the services a case really names, none when it is empty or unclear: who may see
+        the lead (staff_access.py, whose SQL must say the same). Booking uses `service` instead."""
+        wanted = str(text or "").strip().lower()
+        if not wanted:
+            return []
+        pelvic = [s for s in self.services if any(map(is_pelvic, (s.name, *s.aliases)))]
+        gender = gender_of(wanted)
+        if is_pelvic(wanted) and gender is None:
+            return [s.id for s in pelvic]
+        exact = [s.id for s in self.services
+                 if s.name.lower() == wanted or wanted in (a.lower() for a in s.aliases)]
+        if exact:
+            return exact
+        if is_pelvic(wanted):
+            return [s.id for s in pelvic if gender_of(s.name) in (None, gender)]
+        words = _letters(wanted)
+        if not any(len(word) >= 4 and not any(vague.startswith(word) for vague in VAGUE_WORDS)
+                   for word in words.split()):
+            return []
+        found = [s.id for s in self.services if f" {words}" in f" {_letters(s.name)}"]
+        return found if len(found) == 1 else []
 
     def service_by_id(self, service_id: int) -> Service | None:
         return next((s for s in self.services if s.id == service_id), None)

@@ -3442,3 +3442,9 @@ Independent reviewer and breaker (24 voice + 24 SMS chats) found, fixed here:
 - `rpt staff-add` / `rpt staff-list` add the first admin; `rpt agent` now needs `--login-id`.
 - Deploy with the dashboard in one go (`rpt migrate`, `rpt staff-add`, backend, dashboard): the old dashboard
   cannot talk to this backend. No deployment yet.
+- After the first check round: access uses its own case matching (a general pelvic case is for every pelvic
+  service, fragments like "health" count as unknown); a Stride visit's office is its location name first, closed
+  offices included; `db.py` turns Postgres JIT off and the lead list filters each table once (3.5 s to 0.4 s with
+  5,000 leads, 10,000 Stride patients and 50,000 visits); closed offices can be kept on the Team page;
+  `rpt staff-add` changes only what is named.
+- Owner's decision: a person who may open a lead sees all its visits, also of another office or service.

@@ -4,9 +4,11 @@ import argparse
 import json
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import httpx
+import psycopg
 from psycopg.types.json import Jsonb
 
 from .agent.terminal import run_terminal
@@ -345,59 +347,114 @@ def sheet_lists(args) -> None:
     print(json.dumps(lists.run(get_settings(), dry_run=args.dry_run, force=args.force), indent=2))
 
 
+def _named_ids(names: list[str], rows: list[dict], what: str) -> list[int]:
+    known = {row["name"].strip().lower(): row["id"] for row in rows}
+    if any(name.strip().lower() not in known for name in names):
+        raise SystemExit(f"unknown {what}; the {what}s are: {', '.join(sorted(known))}")
+    return [known[name.strip().lower()] for name in names]
+
+
 def staff_add(args: argparse.Namespace) -> None:
-    """Add a team member from the server, or give an existing one this role, offices and access
-    again. This is how the first admin gets in, and the way back when no admin can sign in."""
-    role = {"admin": staff.ADMIN_ROLE, "staff": staff.STAFF_ROLE}[args.role]
-    all_offices = args.all_offices or role == staff.ADMIN_ROLE
-    email, login_id = staff.clean_email(args.email), (args.login_id or "").strip().lower() or None
+    """Add a team member from the server, or change an existing one: only what an option names, so
+    a forgotten option never widens anyone's access. This is how the first admin gets in, and the
+    way back when no admin can sign in."""
+    if args.all_offices and args.office:
+        raise SystemExit("give --all-offices or --office, not both")
+    if args.all_services and args.service:
+        raise SystemExit("give --all-services or --service, not both")
+    try:
+        with transaction() as conn:
+            message = _staff_add(conn, args)
+    except staff.StaffError as error:
+        raise SystemExit(error.detail) from None
+    except psycopg.Error as error:
+        # Postgres repeats the row in its message; this output ends up in terminals and chats.
+        raise SystemExit(f"not saved: the database refused it ({type(error).__name__})") from None
+    print(message)
+
+
+def _staff_add(conn, args: argparse.Namespace) -> str:
+    email, login_id = staff.clean_email(args.email), staff.clean_login_id(args.login_id)
     if not email and not login_id:
         raise SystemExit("give --login-id (password sign-in), --email (Google sign-in) or both")
-    with transaction() as conn:
-        practice = conn.execute("select id from practices where slug='rausch-pt'").fetchone()
-        if not practice:
-            raise SystemExit("run `rpt seed` first")
-        practice_id = practice["id"]
-        known = {office["name"].strip().lower(): office["id"] for office in staff.offices(conn, practice_id)}
-        missing = [name for name in args.office if name.strip().lower() not in known]
-        if missing:
-            raise SystemExit(f"unknown office; the offices are: {', '.join(sorted(known))}")
-        office_ids = [known[name.strip().lower()] for name in args.office]
-        known = {row["name"].strip().lower(): row["id"] for row in staff.services(conn, practice_id)}
-        if any(name.strip().lower() not in known for name in args.service):
-            raise SystemExit(f"unknown service; the services are: {', '.join(sorted(known))}")
-        service_ids = [known[name.strip().lower()] for name in args.service]
-        all_services = not service_ids
-        found = [row for row in staff.people(conn, practice_id)
-                 if (email and row["email"] == email) or (login_id and row["login_id"] == login_id)]
-        if len(found) > 1:
-            raise SystemExit("this email and this login ID belong to two different people")
-        try:
-            if found:
-                changes = {"name": args.name, "role": role, "all_offices": all_offices,
-                           "office_ids": office_ids, "is_active": True,
-                           "all_services": all_services, "service_ids": service_ids,
-                           **({"email": email} if email else {})}
-                _, person = staff.change_person(conn, practice_id, found[0]["id"], changes,
-                                                actor_staff_id=None, from_server=True)
-                if login_id and person["login_id"] != login_id:
-                    conn.execute("update staff_users set login_id=%s where id=%s",
-                                 (login_id, person["id"]))
-            else:
-                person = staff.add_person(
-                    conn, practice_id, actor_staff_id=None, name=args.name, email=email, role=role,
-                    all_offices=all_offices, office_ids=office_ids, login_id=login_id,
-                    all_services=all_services, service_ids=service_ids, from_server=True)
-        except staff.StaffError as error:
-            raise SystemExit(error.detail) from None
-        conn.execute(
-            "insert into dashboard_audit_log(practice_id,actor_id,actor_email,actor_name,action,"
-            "entity_type,entity_id,metadata) values(%s,'server','server','Server command',%s,'staff',%s,%s)",
-            (practice_id, "staff.updated" if found else "staff.added", str(person["id"]),
-             Jsonb({"role": role, "all_offices": all_offices, "office_ids": office_ids,
-                    "all_services": all_services, "service_ids": service_ids})),
-        )
-    print(f"{'Updated' if found else 'Added'} team member {person['id']} ({args.role}).")
+    practice = conn.execute("select id from practices where slug='rausch-pt'").fetchone()
+    if not practice:
+        raise SystemExit("run `rpt seed` first")
+    practice_id = practice["id"]
+    changes: dict[str, Any] = {}
+    if args.name is not None:
+        changes["name"] = args.name
+    if args.role:
+        changes["role"] = {"admin": staff.ADMIN_ROLE, "staff": staff.STAFF_ROLE}[args.role]
+    if args.all_offices or args.role == "admin":
+        changes |= {"all_offices": True, "office_ids": []}
+    if args.office:
+        changes |= {"all_offices": False,
+                    "office_ids": _named_ids(args.office, staff.offices(conn, practice_id), "office")}
+    if args.all_services or args.role == "admin":
+        changes |= {"all_services": True, "service_ids": []}
+    if args.service:
+        changes |= {"all_services": False,
+                    "service_ids": _named_ids(args.service, staff.services(conn, practice_id), "service")}
+    found = [row for row in staff.people(conn, practice_id)
+             if (email and row["email"] == email) or (login_id and row["login_id"] == login_id)]
+    if len(found) > 1:
+        raise SystemExit("this email and this login ID belong to two different people")
+    if found:
+        changes |= {key: value for key, value in (("email", email), ("login_id", login_id)) if value}
+        if args.activate:
+            changes["is_active"] = True
+        before, person = staff.change_person(conn, practice_id, found[0]["id"], changes,
+                                             actor_staff_id=None, from_server=True)
+        changed = _staff_changes(conn, practice_id, before, person)
+        if not changed:
+            return f"Team member {person['id']} is already like this: nothing changed."
+    else:
+        if args.name is None or not args.role:
+            raise SystemExit("this is a new person: give --name and --role too")
+        person = staff.add_person(
+            conn, practice_id, actor_staff_id=None, email=email, login_id=login_id, from_server=True,
+            **{"all_offices": False, "office_ids": [], "all_services": True, "service_ids": [], **changes})
+        before, changed = None, []
+    keys = ("role", "all_offices", "office_ids", "all_services", "service_ids", "is_active")
+    after = {key: person[key] for key in keys}
+    conn.execute(
+        "insert into dashboard_audit_log(practice_id,actor_id,actor_email,actor_name,action,"
+        "entity_type,entity_id,metadata) values(%s,'server','server','Server command',%s,'staff',%s,%s)",
+        (practice_id, "staff.updated" if before else "staff.added", str(person["id"]),
+         Jsonb({"from": {key: before[key] for key in keys}, "to": after} if before else after)),
+    )
+    if before:
+        return f"Updated team member {person['id']}: {'; '.join(changed)}."
+    access = ", ".join(_staff_words(conn, practice_id, person).values())
+    return (f"Added team member {person['id']}: {access}. Signs in with "
+            + " and ".join(way for way, on in (("Google", email), ("the password login", login_id)) if on) + ".")
+
+
+def _staff_words(conn, practice_id: int, row: dict) -> dict[str, str]:
+    """A person's access in words. Never the name or email: this ends up in terminals and chats."""
+    def names(all_of: bool, held: list[int], known: list[dict], what: str) -> str:
+        if all_of:
+            return f"all {what}s"
+        chosen = [k["name"] + ("" if k["is_active"] else " (closed)") for k in known if k["id"] in held]
+        return " + ".join(chosen) or f"no {what} (removed)"
+    return {
+        "role": "admin" if row["role"] == staff.ADMIN_ROLE else "staff",
+        "offices": names(row["all_offices"], row["office_ids"],
+                         staff.offices(conn, practice_id, also=tuple(row["office_ids"])), "office"),
+        "services": names(row["all_services"], row["service_ids"],
+                          staff.services(conn, practice_id, also=tuple(row["service_ids"])), "service"),
+    }
+
+
+def _staff_changes(conn, practice_id: int, before: dict, after: dict) -> list[str]:
+    old, new = _staff_words(conn, practice_id, before), _staff_words(conn, practice_id, after)
+    changed = [f"{key} {old[key]} -> {new[key]}" for key in old if old[key] != new[key]]
+    changed += [f"{word} changed" for key, word in (
+        ("display_name", "name"), ("email", "email"), ("login_id", "login ID")) if before[key] != after[key]]
+    if before["is_active"] != after["is_active"]:
+        changed.append("access switched on")
+    return changed
 
 
 def staff_list() -> None:
@@ -405,18 +462,12 @@ def staff_list() -> None:
     with transaction() as conn:
         practice = conn.execute("select id from practices where slug='rausch-pt'").fetchone()
         rows = staff.people(conn, practice["id"]) if practice else []
-        cases = {s["id"]: s["name"] for row in rows
-                 for s in staff.services(conn, practice["id"], also=tuple(row["service_ids"]))}
-        names = {o["id"]: o["name"] for o in staff.offices(conn, practice["id"])} if practice else {}
+        words = {row["id"]: _staff_words(conn, practice["id"], row) for row in rows}
     for row in rows:
         email = f"{row['email'][:2]}…@{row['email'].split('@')[1]}" if row["email"] else "no email"
         print("  ".join([
-            str(row["id"]), "admin" if row["role"] == staff.ADMIN_ROLE else "staff",
-            "active" if row["is_active"] else "off", email, f"login-id={row['login_id'] or '-'}",
-            "all offices" if row["all_offices"] else
-            ", ".join(names.get(i, "closed office") for i in row["office_ids"]),
-            "all services" if row["all_services"] else
-            "only " + (", ".join(cases[i] for i in row["service_ids"]) or "removed services"),
+            str(row["id"]), words[row["id"]]["role"], "active" if row["is_active"] else "off", email,
+            f"login-id={row['login_id'] or '-'}", words[row["id"]]["offices"], words[row["id"]]["services"],
             "google linked" if row["google_linked"] else "google not linked",
         ]))
 
@@ -461,15 +512,17 @@ def main() -> None:
     agent.add_argument("--login-id", required=True,
                        help="the team member asking (their password login ID); their offices apply")
     member = subparsers.add_parser("staff-add",
-                                   help="add a team member, or give one access again (first admin)")
-    member.add_argument("--name", required=True)
-    member.add_argument("--role", choices=("admin", "staff"), required=True)
+                                   help="add a team member (first admin), or change what the options name")
+    member.add_argument("--name", help="needed for a new person")
+    member.add_argument("--role", choices=("admin", "staff"), help="needed for a new person")
     member.add_argument("--email", help="Google address that may sign in")
     member.add_argument("--login-id", help="id in the dashboard's DASHBOARD_USERS_JSON")
     member.add_argument("--all-offices", action="store_true")
     member.add_argument("--office", action="append", default=[], help="repeat for several")
     member.add_argument("--service", action="append", default=[],
-                        help="only this service (repeat for several); without it all services")
+                        help="only this service (repeat for several); a new person without it has all")
+    member.add_argument("--all-services", action="store_true")
+    member.add_argument("--activate", action="store_true", help="switch access on again")
     args = parser.parse_args()
     commands = {
         "migrate": migrate,

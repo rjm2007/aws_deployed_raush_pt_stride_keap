@@ -104,17 +104,27 @@ page counts on the next click. Admins manage people on the Team page.
 - A person sees only leads whose location is one of their offices. A lead with no known office is for people
   with all offices.
 - A person limited to services sees only leads whose case is one of them. An empty or unknown case is visible to
-  everybody in that office.
+  everybody in that office; a pelvic case that does not say female or male is for everybody with a pelvic service.
+- A person who may open a lead sees all its visits, also those at another office or for another service, so
+  nobody books the patient twice. The calendar shows only visits of their own offices and services.
 - Someone else's lead answers 404, the same as a lead that does not exist.
 - Only an admin can change global cadence/templates or permanently delete leads, cadence versions and templates.
 
 Add the first admin on the server (the Team page needs an admin to open it):
 
 ```bash
-rpt staff-add --name "First Admin" --role admin --email person@example.com   # signs in with Google
-rpt staff-add --name "First Admin" --role admin --login-id admin             # an id from DASHBOARD_USERS_JSON
+rpt staff-add --name "First Admin" --role admin --email person@example.com --login-id admin
 rpt staff-list
 ```
+
+One command, one person: `--email` is the Google address, `--login-id` the id in `DASHBOARD_USERS_JSON`, so both
+sign-ins open the same account. For a person who already exists, `staff-add` changes only what its options name
+and prints what changed; `--activate` switches access on again.
+
+- Renaming an office hides its leads from people limited to offices until the leads' Location text says the new
+  name. People with all offices still see them.
+- One phone number has one open lead (the older rule): a newer Sheet row, or a restart, closes the other lead
+  with that number even when it belongs to another office.
 
 `STAFF_WORKSPACE_DOMAIN` (default `rauschpt.net`): addresses in this domain must sign in with an account the
 company's Google Workspace manages. Google keys belong to the dashboard, not to this backend.

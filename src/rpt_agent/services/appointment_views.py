@@ -215,6 +215,11 @@ def _office_columns(scope: AccessScope, office_sql: str) -> str:
             + (scope.leads("l") if scope.limited else "true") + " as lead_visible,")
 
 
+def _lead_case(scope: AccessScope) -> str:
+    """The lead's case as a visit's label, only for whoever may open that lead."""
+    return f"case when {scope.leads('l')} then l.lead_type end" if scope.limited else "l.lead_type"
+
+
 def load_records(conn, practice_id: int, *, scope: AccessScope, lower: datetime | None = None,
                  upper: datetime | None = None, lead_ids: list | None = None,
                  limit: int = 2000, waiting_only: bool = False,
@@ -241,7 +246,7 @@ def load_records(conn, practice_id: int, *, scope: AccessScope, lower: datetime 
     )
     native = conn.execute(
         "select a.id,a.lead_id,l.full_name,l.first_name,l.last_name,a.appointment_type_id,a.start_utc,a.end_utc,a.clinician_id,"
-        "a.location_id,l.location,coalesce(ct.name,l.lead_type) as case_title,"
+        "a.location_id,l.location,coalesce(ct.name," + _lead_case(scope) + ") as case_title,"
         "l.source_system as lead_source,a.state,a.needs_staff_review,a.stride_appointment_id,"
         "coalesce(a.confirmed_at,a.booked_at,a.created_at) as booked_at," + _OURS + ","
         + (_office_columns(scope, booking_office_sql("a", "l")) if booking else "")
@@ -270,7 +275,7 @@ def load_records(conn, practice_id: int, *, scope: AccessScope, lower: datetime 
             "sa.appointment_type_id,su.credentials as clinician_role,"
             "coalesce(l.full_name,nullif(trim(concat_ws(' ',sp.first_name,sp.last_name)),'')) "
             "as full_name,sa.start_utc,sa.end_utc,sa.clinician_id,sa.clinician_name,"
-            "sa.location_id,sa.location_name as location,coalesce(sc.title,l.lead_type) as case_title,"
+            "sa.location_id,sa.location_name as location,coalesce(sc.title," + _lead_case(scope) + ") as case_title,"
             "sa.appointment_type as type,sa.status as state,l.source_system as lead_source,"
             "sa.stride_id as stride_appointment_id,"
             "coalesce(a.confirmed_at,a.booked_at,sa.stride_created_at,sa.created_at) as booked_at,"
@@ -302,9 +307,10 @@ def load_records(conn, practice_id: int, *, scope: AccessScope, lower: datetime 
     names, location_names, clinics, roles = practitioner_names(conn, practice_id, tables["booking"])
     first_visits = first_visit_types(conn, practice_id, tables["booking"])
     for row in native + imported:
-        # The clinic the visit is at (staff_access), so the label and who may see it agree.
+        # The clinic the visit is at (staff_access), so the label and who may see it agree. When that
+        # rule finds none, the Stride location id may not guess one either.
         row["location"] = row.get("office") or clinic_name(
-            row.get("location_id"), row.get("location"), location_names, clinics)
+            None if "office" in row else row.get("location_id"), row.get("location"), location_names, clinics)
         # Our own clinician list (credentials typed by the clinic) wins over Stride's users export.
         row["clinician_role"] = roles.get(str(row.get("clinician_id"))) or row.get("clinician_role")
     for row in native + imported:

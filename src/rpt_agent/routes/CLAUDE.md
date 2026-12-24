@@ -31,7 +31,7 @@ The staff assistant router (`/api/v1/dashboard/assistant`) lives in `../agent/ro
   returns detail with events, calls, messages, appointments, history and the `activity` feed.
 - `_audit(...)` writes `dashboard_audit_log` with actor name and lead id; call it for every staff mutation.
 - Access: `security._check_access_rule` applies the route's line in `../access_rules.py`; lead routes then pass
-  `actor.access` (`services/staff_access.py`) to the query or call `can_see_lead`. Refused = 404.
+  `actor.scope` (`services/staff_access.py`) to the query or call `can_see_lead`. Refused = 404.
 - `_require_super_admin` guards global cadence/template writes and deletes (call it before opening a
   transaction).
 - `POST /leads/{id}/stage` drives board drag-and-drop (including restart from Day 0 when moved to New).

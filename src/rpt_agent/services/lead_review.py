@@ -1355,7 +1355,7 @@ def _refuse_out_of_reach(conn, lead: dict, code: str, details: dict, scope: Acce
     directory = load_directory(conn, lead["practice_id"])
     new_value = details.get("new_raw") or details.get("new_value")
     if code == "case_changed":
-        if not scope.has_case(directory.case_services(new_value)):
+        if not scope.has_case(directory.access_services(new_value)):
             raise ReviewError(403, "The new case is not one of your services. Someone with access to "
                                    "every service has to move this lead.")
         return

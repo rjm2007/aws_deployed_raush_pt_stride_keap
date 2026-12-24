@@ -11,12 +11,16 @@ admins could demote each other and lock the clinic out.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 from psycopg.errors import UniqueViolation
 
 ADMIN_ROLE, STAFF_ROLE = "super_admin", "employee"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+LOGIN_ID_PATTERN = re.compile(r"^(?!staff-[0-9]+$)[a-z0-9][a-z0-9._-]{2,31}$")
+# Letters to Unicode, blank on the screen (Hangul fillers).
+_BLANK_LETTERS = "\u115f\u1160\u3164\uffa0"
 
 _PEOPLE_SQL = (
     "select s.id,s.email,s.login_id,s.display_name,s.role,s.all_offices,s.all_services,s.is_active,"
@@ -38,19 +42,38 @@ def clean_email(value: str | None) -> str | None:
     email = (value or "").strip().lower()
     if not email:
         return None
-    if len(email) > 254 or not EMAIL_PATTERN.match(email):
+    if len(email) > 254 or not email.isprintable() or not EMAIL_PATTERN.match(email):
         raise StaffError(422, "Enter a full email address.")
     return email
+
+
+def clean_name(value: str) -> str:
+    """A name people can read on the Team page: at least one letter or digit, no control characters
+    or broken text (which the database refuses)."""
+    name = value.strip()
+    if (not 1 <= len(name) <= 120 or any(unicodedata.category(c) in ("Cc", "Cs") for c in name)
+            or not any(c.isalnum() and c not in _BLANK_LETTERS for c in name)):
+        raise StaffError(422, "Enter a name.")
+    return name
+
+
+def clean_login_id(value: str | None) -> str | None:
+    login_id = (value or "").strip().lower()
+    if login_id and not LOGIN_ID_PATTERN.match(login_id):
+        raise StaffError(422, "A login ID has 3 to 32 letters, digits, dots, dashes or underscores.")
+    return login_id or None
 
 
 def _lock(conn, practice_id: int) -> None:
     conn.execute("select pg_advisory_xact_lock(hashtextextended(%s,0))", (f"staff:{practice_id}",))
 
 
-def offices(conn, practice_id: int) -> list[dict[str, Any]]:
+def offices(conn, practice_id: int, *, also: tuple[int, ...] = ()) -> list[dict[str, Any]]:
+    """The open offices, plus closed ones someone still holds (`also`)."""
     return conn.execute(
-        "select id,name from booking_locations where practice_id=%s and is_active "
-        "order by sort_order,lower(name)", (practice_id,),
+        "select id,name,is_active from booking_locations where practice_id=%s "
+        "and (is_active or id=any(%s)) order by is_active desc,sort_order,lower(name)",
+        (practice_id, list(also)),
     ).fetchall()
 
 
@@ -74,7 +97,7 @@ def viewer(conn, actor) -> dict[str, Any]:
     return {
         "staff_id": actor.staff_id, "user_id": actor.user_id, "name": actor.display_name,
         "role": actor.role, "all_offices": actor.all_offices,
-        "offices": [office for office in every if actor.scope.has_office(office["id"])],
+        "offices": [{"id": office["id"], "name": office["name"]} for office in every if actor.scope.has_office(office["id"])],
         "all_services": actor.all_services,
         "services": [{"id": s["id"], "name": s["name"]} for s in services(conn, actor.practice_id)
                      if actor.scope.has_service(s["id"])],
@@ -135,7 +158,7 @@ def add_person(conn, practice_id: int, *, actor_staff_id: int | None, name: str,
     _lock(conn, practice_id)
     if not from_server:
         _require_admin_still(conn, practice_id, actor_staff_id)
-    email = clean_email(email)
+    name, email, login_id = clean_name(name), clean_email(email), clean_login_id(login_id)
     if not email and not login_id:
         raise StaffError(422, "Enter a full email address.")
     _check_admin(role, all_offices, all_services)
@@ -147,7 +170,7 @@ def add_person(conn, practice_id: int, *, actor_staff_id: int | None, name: str,
             row = conn.execute(
                 "insert into staff_users(practice_id,email,login_id,display_name,role,all_offices,"
                 "all_services) values(%s,%s,%s,%s,%s,%s,%s) returning id",
-                (practice_id, email, login_id, name.strip(), role, all_offices, all_services),
+                (practice_id, email, login_id, name, role, all_offices, all_services),
             ).fetchone()
     except UniqueViolation:
         raise StaffError(409, "This person is already on the team list.") from None
@@ -159,8 +182,7 @@ def add_person(conn, practice_id: int, *, actor_staff_id: int | None, name: str,
 def change_person(conn, practice_id: int, staff_id: int, changes: dict[str, Any], *,
                   actor_staff_id: int | None, from_server: bool = False) -> tuple[dict, dict]:
     """Apply `changes` (name, email, role, all_offices, office_ids, all_services,
-    service_ids, is_active). Returns the person
-    before and after. Refuses your own access and the last active admin."""
+    service_ids, is_active; from the server also login_id). Returns the person before and after. Refuses your own access and the last active admin."""
     _lock(conn, practice_id)
     if not from_server:
         _require_admin_still(conn, practice_id, actor_staff_id)
@@ -172,6 +194,8 @@ def change_person(conn, practice_id: int, staff_id: int, changes: dict[str, Any]
     service_ids = changes.get("service_ids", before["service_ids"])
     is_active = changes.get("is_active", before["is_active"])
     email = clean_email(changes["email"]) if "email" in changes else before["email"]
+    name = clean_name(changes["name"]) if "name" in changes else before["display_name"]
+    login_id = clean_login_id(changes.get("login_id")) or before["login_id"]
     offices_changed = all_offices != before["all_offices"] or (
         not all_offices and sorted(set(office_ids)) != list(before["office_ids"]))
     services_changed = all_services != before["all_services"] or (
@@ -195,9 +219,10 @@ def change_person(conn, practice_id: int, staff_id: int, changes: dict[str, Any]
         raise StaffError(409, "This is the last admin. Make someone else an admin first.")
     _check_admin(role, all_offices, all_services)
     # Only checked when they change: a clinic or service closed since then must not block a rename.
-    # A switched-off service they already hold may stay ticked.
+    # A closed office or switched-off service they already hold may stay ticked; it opens nothing.
     if offices_changed:
-        office_ids = _pick(office_ids, all_offices, {o["id"] for o in offices(conn, practice_id)}, "office")
+        known = {o["id"] for o in offices(conn, practice_id, also=tuple(before["office_ids"]))}
+        office_ids = _pick(office_ids, all_offices, known, "office")
     if services_changed:
         known = {s["id"] for s in services(conn, practice_id, also=tuple(before["service_ids"]))}
         service_ids = _pick(service_ids, all_services, known, "service")
@@ -207,16 +232,16 @@ def change_person(conn, practice_id: int, staff_id: int, changes: dict[str, Any]
     try:
         with conn.transaction():
             conn.execute(
-                "update staff_users set display_name=%s,email=%s,role=%s,all_offices=%s,"
+                "update staff_users set display_name=%s,email=%s,login_id=%s,role=%s,all_offices=%s,"
                 "all_services=%s,is_active=%s,"
                 "google_sub=case when %s then null else google_sub end,"
                 "google_linked_at=case when %s then null else google_linked_at end,"
                 "session_version=session_version+%s where id=%s",
-                (changes.get("name", before["display_name"]).strip(), email, role, all_offices,
+                (name, email, login_id, role, all_offices,
                  all_services, is_active, new_account, new_account, int(ends_sessions), staff_id),
             )
     except UniqueViolation:
-        raise StaffError(409, "Someone else on the team list has this email.") from None
+        raise StaffError(409, "Someone else on the team list has this email or login ID.") from None
     if offices_changed:
         _save_offices(conn, staff_id, office_ids)
     if services_changed:
@@ -265,7 +290,7 @@ def _active(row) -> None:
 def password_sign_in(conn, login_id: str) -> dict[str, Any]:
     """The dashboard server has checked the password of `login_id`; is that person on the team?"""
     row = conn.execute(
-        "select id,is_active from staff_users where login_id=%s", (login_id,)
+        "select id,is_active from staff_users where login_id=%s for update", (clean_login_id(login_id),)
     ).fetchone()
     _active(row)
     return _signed_in(conn, row["id"])
@@ -277,7 +302,7 @@ def google_sign_in(conn, *, sub: str, email: str, email_verified: bool, hosted_d
     session and whether this sign-in linked the account."""
     if not email_verified:
         raise StaffError(403, UNVERIFIED, "unverified")
-    email = email.strip().lower()
+    email = clean_email(email) or ""
     row = conn.execute(
         "select id,practice_id,is_active,google_sub from staff_users where email=%s for update",
         (email,),

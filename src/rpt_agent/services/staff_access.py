@@ -13,10 +13,14 @@ nobody writes the rule by hand. A row must pass both halves:
 - A lead's office is the clinic its location names, by the same rule as `clinic_directory.Directory
   .clinic` (exact in any case, else the one clinic whose name is in the words). Parity is tested in
   tests/test_office_access_integration.py: change both together.
-- A lead's services are those its case names by the booking engine's matching (`Directory
-  .case_services`, same parity test), without its last step, the practice default.
+- A lead's services are those its case really names (`Directory.access_services`, same parity test):
+  a service's name or alias, a shortened name that can mean one service only, or every pelvic service
+  for a pelvic case that does not say female or male. Not the booking engine's matching: that one has
+  to pick a service, this one must not hide a patient on a guess.
 - A visit's office is the clinic the visit is at and its service the one it is booked as, not the
   lead's.
+- A lead a person may open shows all its visits, whatever their office or service, so the front desk
+  never books the patient twice (owner). Calendars and visit lists show only the person's own.
 
 The conditions carry ids as plain integers and no parameters, so they fit into any query
 whatever its placeholder style.
@@ -25,12 +29,19 @@ whatever its placeholder style.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import UUID
 
 # How a case names a pelvic service, in SQL. clinic_directory has the same patterns for Python;
 # slot_booking.CONTEXT_SQL uses these too.
 PELVIC_SQL_PATTERN = r"\mpelvic"
 FEMALE_SQL_PATTERN = r"\m(female|woman|women|womens|lady|ladies)\M"
 MALE_SQL_PATTERN = r"\m(male|man|men|mens)\M"
+
+# Words that say nothing about which service a shortened case means ("health", "evaluation"): a lead
+# with only these is unrecognised, so everyone at the office sees it.
+VAGUE_WORDS = ("evaluation", "health", "initial", "visit", "appointment", "session", "treatment",
+               "therapy", "general", "follow", "patient", "consultation", "service", "female", "women",
+               "womens", "woman", "ladies", "male", "mens")
 
 _SPACE = r"E' \t\n\r\f'"
 
@@ -39,25 +50,35 @@ def _letters(sql: str) -> str:
     return f"btrim(regexp_replace(lower({sql}),'[^a-z]+',' ','g'))"
 
 
-def clinic_named_sql(practice: str, text: str) -> str:
-    """The id of the active clinic `text` names, or null (Directory.clinic as SQL)."""
+def _named(practice: str, text: str, which: str) -> str:
     wanted, name = f"lower(btrim({text},{_SPACE}))", f"lower(btrim(o.name,{_SPACE}))"
     return (
         "(select case when count(*) filter (where named.exact)>0 "
         "then min(named.id) filter (where named.exact) when count(*)=1 then min(named.id) end "
         f"from (select o.id,{name}={wanted} as exact from booking_locations o "
-        f"where o.practice_id={practice} and o.is_active and {wanted}<>'' and ({name}={wanted} "
+        f"where o.practice_id={practice}{which} and {wanted}<>'' and ({name}={wanted} "
         f"or ({_letters('o.name')}<>'' "
         f"and strpos(' '||{_letters(text)}||' ',' '||{_letters('o.name')}||' ')>0))) named)"
     )
 
 
+def clinic_named_sql(practice: str, text: str) -> str:
+    """The id of the active clinic `text` names, or null (Directory.clinic as SQL)."""
+    return _named(practice, text, " and o.is_active")
+
+
 def _only_clinic_on(practice: str, stride_location: str) -> str:
-    """The clinic with this Stride location id, when just one has it (the demo's three share one)."""
+    """The clinic with this Stride location id, when just one has it (the demo's three share one).
+    Closed clinics count: closing two of the three must not hand their visits to the third."""
     return (
         "(select case when count(*)=1 then min(o.id) end from booking_locations o "
-        f"where o.practice_id={practice} and o.is_active and o.stride_location_id={stride_location})"
+        f"where o.practice_id={practice} and o.stride_location_id={stride_location})"
     )
+
+
+def _open(office_sql: str) -> str:
+    """The office found, unless it is closed: then nobody's but the all-offices people's."""
+    return f"(select o.id from booking_locations o where o.id={office_sql} and o.is_active)"
 
 
 def lead_office_sql(lead: str = "l") -> str:
@@ -67,25 +88,25 @@ def lead_office_sql(lead: str = "l") -> str:
 def booking_office_sql(booking: str = "a", lead: str = "l") -> str:
     """The clinic of our own booking: the one it was booked at, else (bookings from before the
     booking engine) its Stride location or the lead's clinic."""
-    return (
-        f"(case when {booking}.booking_location_id is not null then (select o.id from "
-        f"booking_locations o where o.id={booking}.booking_location_id and o.is_active) else "
-        f"coalesce({_only_clinic_on(f'{booking}.practice_id', f'{booking}.location_id')},"
-        f"{lead_office_sql(lead)}) end)"
+    return _open(
+        f"coalesce({booking}.booking_location_id,"
+        f"{_only_clinic_on(f'{booking}.practice_id', f'{booking}.location_id')},"
+        f"{lead_office_sql(lead)})"
     )
 
 
 def stride_visit_office_sql(visit: str = "sa") -> str:
-    """The clinic of a visit in Stride's export: its Stride location's, else the clinic our own
-    booking of it was made at when several clinics share that Stride location, else the clinic
-    Stride's location name names."""
-    return (
-        f"coalesce({_only_clinic_on(f'{visit}.practice_id', f'{visit}.location_id')},"
-        "(select o.id from appointments ours join booking_locations o on o.id=ours.booking_location_id "
-        f"where ours.practice_id={visit}.practice_id "
-        f"and ours.stride_appointment_id={visit}.stride_id and o.is_active "
+    """The clinic of a visit in Stride's export: the one Stride's location name names, else the clinic
+    our own booking of it was made at, else the only clinic with its Stride location id. Closed
+    clinics are looked at too, so a visit at one is never taken for its neighbour's."""
+    practice = f"{visit}.practice_id"
+    return _open(
+        f"coalesce({_named(practice, f'{visit}.location_name', '')},"
+        "(select ours.booking_location_id from appointments ours join booking_locations o "
+        f"on o.id=ours.booking_location_id where ours.practice_id={practice} "
+        f"and ours.stride_appointment_id={visit}.stride_id "
         f"and o.stride_location_id={visit}.location_id order by ours.id desc limit 1),"
-        f"{clinic_named_sql(f'{visit}.practice_id', f'{visit}.location_name')})"
+        f"{_only_clinic_on(practice, f'{visit}.location_id')})"
     )
 
 
@@ -98,20 +119,32 @@ def _gender(sql: str) -> str:
 
 
 def services_named_sql(practice: str, text: str, *, partial: bool = True) -> str:
-    """The ids (bigint[]) of the active services `text` can mean, {} when it names none: its name or
-    an alias, else every name it is part of ("pelvic"), else for a pelvic case the pelvic services
-    that fit (Directory.case_services as SQL). `partial` off for Stride's own words: an appointment
-    type "Evaluation" is not our "Pelvic Health Evaluation"."""
+    """The ids (bigint[]) of the active services `text` names, {} when it names none
+    (Directory.access_services as SQL). `partial` off for Stride's own words: an appointment type is
+    matched by its whole name only."""
     wanted, name = f"lower(btrim({text},{_SPACE}))", "lower(ct.name)"
-    part = f"when strpos({name},{wanted})>0 then 1 " if partial else ""
+    gender = _gender("w.wanted")
+    # A service is pelvic by its name or by any of its aliases.
+    pelvic = (f"({name} ~ '{PELVIC_SQL_PATTERN}' or exists(select 1 from unnest(ct.aliases) alias "
+              f"where lower(alias) ~ '{PELVIC_SQL_PATTERN}'))")
+    part = ("" if not partial else
+            f" when not w.pelvic and w.meaningful and strpos(' '||{_letters('ct.name')},' '||w.words)>0 "
+            "then 2")
+    vague = ",".join(f"'{word}'" for word in VAGUE_WORDS)
     return (
-        "array(select fit.id from (select ranked.id,ranked.rank,min(ranked.rank) over () as best "
-        f"from (select ct.id,case when {name}={wanted} or {wanted}=any(select lower(alias) "
-        f"from unnest(ct.aliases) alias) then 0 {part}"
-        f"when {wanted} ~ '{PELVIC_SQL_PATTERN}' and {name} ~ '{PELVIC_SQL_PATTERN}' "
-        f"and coalesce({_gender(wanted)}={_gender(name)},true) then 2 end as rank "
-        f"from case_types ct where ct.practice_id={practice} and ct.is_active and {wanted}<>''"
-        ") ranked where ranked.rank is not null) fit where fit.rank=fit.best)"
+        "array(select fit.id from (select ranked.id,ranked.rank,min(ranked.rank) over () as best,"
+        "count(*) over (partition by ranked.rank) as n from (select ct.id,case "
+        f"when w.pelvic and w.gender is null then case when {pelvic} then 0 end "
+        f"when {name}=w.wanted or w.wanted=any(select lower(alias) from unnest(ct.aliases) alias) then 0 "
+        f"when w.pelvic and {pelvic} and coalesce(w.gender={_gender(name)},true) then 1{part} end as rank "
+        f"from (select v.*,{gender.replace('w.', 'v.')} as gender,"
+        f"v.wanted ~ '{PELVIC_SQL_PATTERN}' as pelvic,"
+        "exists(select 1 from unnest(string_to_array(v.words,' ')) word where length(word)>=4 "
+        f"and not exists(select 1 from unnest(array[{vague}]) vague where starts_with(vague,word))) as meaningful "
+        f"from (select {wanted} as wanted,{_letters(text)} as words offset 0) v offset 0) w "
+        f"join case_types ct on ct.practice_id={practice} and ct.is_active and w.wanted<>''"
+        # A shortened name counts only when it can mean one service.
+        ") ranked where ranked.rank is not null) fit where fit.rank=fit.best and (fit.rank<2 or fit.n=1))"
     )
 
 
@@ -180,7 +213,7 @@ class AccessScope:
         return self.all_services or (service_id is not None and service_id in self.service_ids)
 
     def has_case(self, service_ids: list[int]) -> bool:
-        """May they work on a case that names these services (Directory.case_services)?"""
+        """May they work on a case that names these services (Directory.access_services)?"""
         return not service_ids or any(self.has_service(service_id) for service_id in service_ids)
 
     # --- as SQL conditions ---------------------------------------------------------------------
@@ -243,7 +276,11 @@ def can_see_lead(conn, scope: AccessScope, lead_id, *, lock: bool = False) -> bo
     until the end of the transaction, so its office cannot change under a write."""
     if not scope.limited:
         return True  # the caller's own query decides whether the lead exists
+    try:
+        lead_id = UUID(str(lead_id))
+    except ValueError:
+        return False
     return conn.execute(
-        "select 1 from leads l where l.id::text=%s and " + scope.leads("l")
-        + (" for update" if lock else ""), (str(lead_id),)
+        "select 1 from leads l where l.id=%s and " + scope.leads("l")
+        + (" for update" if lock else ""), (lead_id,)
     ).fetchone() is not None

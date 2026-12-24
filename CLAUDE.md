@@ -78,7 +78,7 @@ public port), `dashboard` (from `../rpt_frontend`) and `mock-stride`
   read from the database on every request, never from a header. `super_admin` ("Admin") manages the team and
   global cadence/template changes and deletes; everyone else is `employee` ("Staff").
 - **Office and service limits**: `services/staff_access.py` is the only place that decides which leads, visits
-  and Stride patients a person may see. Use `actor.access` in every new query. Every dashboard route needs a
+  and Stride patients a person may see. Use `actor.scope` in every new query. Every dashboard route needs a
   line in `access_rules.py`, or it is refused and `tests/test_access_rules.py` fails.
 
 ## Conventions

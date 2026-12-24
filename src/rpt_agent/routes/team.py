@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..config import get_settings
 from ..db import transaction
@@ -30,7 +30,7 @@ class PasswordSession(BaseModel):
 
 class GoogleSession(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    sub: str = Field(min_length=1, max_length=255)
+    sub: str = Field(min_length=1, max_length=255, pattern=r"^[!-~]+$")
     email: str = Field(min_length=3, max_length=254)
     email_verified: bool = Field(strict=True)
     hosted_domain: str | None = Field(default=None, max_length=253)
@@ -56,13 +56,6 @@ class PersonCreate(BaseModel):
 
     _lists = model_validator(mode="after")(_lists_mean_only_these)
 
-    @field_validator("name")
-    @classmethod
-    def name_not_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("name must not be blank")
-        return value.strip()
-
 
 class PersonUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -76,13 +69,6 @@ class PersonUpdate(BaseModel):
     is_active: bool | None = Field(default=None, strict=True)
 
     _lists = model_validator(mode="after")(_lists_mean_only_these)
-
-    @field_validator("name")
-    @classmethod
-    def name_not_blank(cls, value: str | None) -> str | None:
-        if value is not None and not value.strip():
-            raise ValueError("name must not be blank")
-        return value
 
 
 def _refuse(error: StaffError) -> HTTPException:
@@ -139,10 +125,11 @@ def _public(row: dict[str, Any], actor: DashboardActor) -> dict[str, Any]:
 def team(actor: Actor):
     with transaction() as conn:
         people = staff.people(conn, actor.practice_id)
-        held = tuple({service_id for row in people for service_id in row["service_ids"]})
+        held = {key: tuple({value for row in people for value in row[key]})
+                for key in ("office_ids", "service_ids")}
         return {"people": [_public(row, actor) for row in people],
-                "offices": staff.offices(conn, actor.practice_id),
-                "services": staff.services(conn, actor.practice_id, also=held)}
+                "offices": staff.offices(conn, actor.practice_id, also=held["office_ids"]),
+                "services": staff.services(conn, actor.practice_id, also=held["service_ids"])}
 
 
 def _access(row: dict[str, Any]) -> dict[str, Any]:

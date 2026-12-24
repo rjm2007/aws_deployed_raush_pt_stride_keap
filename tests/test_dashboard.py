@@ -168,7 +168,7 @@ class SnapshotConnection:
                 ),
             }
             return Result([dict(row, office="Dana Point"), dict(row, office=None)])
-        if sql.startswith(("select id,name from booking_locations", "select id,name,is_active from case_types")):
+        if sql.startswith(("select id,name,is_active from booking_locations", "select id,name,is_active from case_types")):
             return Result([])
         if "distinct coalesce(nullif(trim(owner)" in sql:
             return Result([{"owner": "Unassigned"}])
