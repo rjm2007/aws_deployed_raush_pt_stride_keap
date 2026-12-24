@@ -310,6 +310,20 @@ def test_a_spent_cadence_is_listed_before_the_worker_closes_it(env):
     assert env.tasks()[lead]["Reason"] == NO_ANSWER
 
 
+def test_the_same_phone_later_declined_or_booked_is_not_chased_on_the_old_row(env):
+    phones = [f"+1555{uuid4().int % 10**7:07d}" for _ in range(3)]
+    declined, booked, earlier = [no_answer_lead(env, phone=phone) for phone in phones]
+    sweep()
+    env.lead(phone=phones[0], status="declined", cadence="terminated")  # a newer row, finished
+    long_ago = datetime.now(UTC) - timedelta(days=200)
+    env.lead(phone=phones[1], status="booked", cadence="completed", created_at=long_ago,
+             status_changed_at=datetime.now(UTC) + timedelta(seconds=1))
+    env.lead(phone=phones[2], status="booked", cadence="completed", created_at=long_ago,
+             status_changed_at=long_ago)  # last year's visit says nothing about this referral
+    env.run()
+    assert {declined, booked, earlier} & set(env.tasks()) == {earlier}
+
+
 def test_a_flagged_lead_who_asked_not_to_be_called_says_so(env):
     lead = env.lead(calls=[(local(1, 10), "callback")], call_opt_out=True)
     env.flag(lead, "sms_failed")
