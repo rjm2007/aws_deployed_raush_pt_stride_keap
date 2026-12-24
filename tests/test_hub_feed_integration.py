@@ -27,6 +27,7 @@ from rpt_agent.services import hub_feed
 from rpt_agent.services.analytics import load_analytics
 from rpt_agent.services.hub_feed import (
     NO_ANSWER,
+    NO_BOOKING,
     PIPELINE_HEADER,
     PIPELINE_TAB,
     RETRY_SECONDS,
@@ -45,6 +46,8 @@ OFFICES = ["Laguna Niguel", "Dana Point", "Mission Viejo"]
 WEEKDAYS = {str(day): {"open": "08:00", "close": "17:00"} for day in range(1, 6)}
 TZ = ZoneInfo("America/Los_Angeles")
 PRIVATE = ["Zelda", "Quixote", "zelda@example.test", "1971-03-09", "Lumbar fusion", "secret-note"]
+REFERRED_BY = ["Dr Lee knee pain", "Dr Lee, torn ACL", "low back pain", "wife Maria Rao", "Zelda Q",
+               "born 3/9/71", "maria@example.test", "555-201-0001", "Dr Lee - Lumbar fusion"]
 
 
 @pytest.fixture
@@ -63,7 +66,7 @@ def env(monkeypatch, tmp_path):
         monkeypatch.setenv(key, value)
     get_settings.cache_clear()
     get_pool.cache_clear()
-    monkeypatch.setattr(hub_feed, "_state", {"next": 0.0})
+    monkeypatch.setattr(hub_feed, "_state", {"next": 0.0, "errors": []})
     conn = psycopg.connect(url, row_factory=dict_row, autocommit=True)
     practice = conn.execute(
         "insert into practices(name,slug,timezone) values('Synthetic',%s,'America/Los_Angeles') "
@@ -180,7 +183,7 @@ def sweep():
     run_safety_checks(WorkflowTrace("test", "worker"))
 
 
-def test_pipeline_equals_analytics_and_keeps_one_row_per_day_and_office(env, monkeypatch):
+def test_pipeline_equals_analytics_and_keeps_one_row_per_day_and_office(env):
     env.lead("Laguna Niguel", status="new", cadence="pending")
     env.lead("Dana Point", calls=[(local(1, 10), "callback")], texts=[(local(1, 11), "delivered")],
              created_at=local(1, 9))
@@ -195,6 +198,8 @@ def test_pipeline_equals_analytics_and_keeps_one_row_per_day_and_office(env, mon
     assert {office for _, office in first} >= {*OFFICES, "No location"}
     for (day, office), row in first.items():
         assert day == today
+        if office == "Other office":
+            continue  # leads other suites left behind; test_office_is_a_clinic_or_a_fixed_label
         if office not in analytics["counts_by_location"]:
             assert office == "Mission Viejo"  # an active clinic with no leads: zeros, blank medians
             assert row[2:19] == [0] * 10 + ["", ""] + [0] * 5
@@ -224,14 +229,60 @@ def test_pipeline_equals_analytics_and_keeps_one_row_per_day_and_office(env, mon
     if "No location" not in load_offices():
         assert second[today, "No location"][2:12] == [0] * 10
 
-    # The next day: new rows below, today's untouched.
+
+def test_a_new_day_adds_rows_and_corrects_only_yesterdays_leads_created(env, monkeypatch):
     real = hub_feed.load_feed
-    monkeypatch.setattr(hub_feed, "load_feed", lambda conn, settings: replace(
-        feed := real(conn, settings), now=feed.now + timedelta(days=1)))
+
+    def days_ago(days):
+        monkeypatch.setattr(hub_feed, "load_feed", lambda conn, settings: replace(
+            feed := real(conn, settings), now=feed.now - timedelta(days=days), created_yesterday={}))
+        env.run()
+
+    days_ago(2)
+    days_ago(1)  # yesterday's last run
+    before = env.pipeline()
+    env.lead("Dana Point", created_at=local(1, 23, 50))
+    env.lead("dana point ", created_at=local(1, 0, 5))
+    env.lead("Dana Point", created_at=local(2, 23, 50))
+    env.lead("Mission Viejo", created_at=local(0, 0, 1))
+    monkeypatch.setattr(hub_feed, "load_feed", real)
     env.run()
-    third = env.pipeline()
-    assert {key: row for key, row in third.items() if key[0] == today} == second
-    assert {office for day, office in third if day == today + 1} >= set(OFFICES)
+    after = env.pipeline()
+    today, created = serial(local(0, 0).date()), PIPELINE_HEADER.index("Leads Created Today")
+    assert {day for day, _ in after} == {today - 2, today - 1, today}
+    assert after[today, "Mission Viejo"][created] == 1
+    assert after[today - 1, "Dana Point"][created] == 2
+    assert after[today - 1, "Mission Viejo"][created] == 0
+    for key, row in before.items():
+        same = [i for i in range(20) if key[0] == today - 2 or i != created]
+        assert [after[key][i] for i in same] == [row[i] for i in same], key
+
+
+def test_office_is_a_clinic_or_a_fixed_label(env):
+    env.run()  # what other suites left behind
+    left = next(row for (_, office), row in env.pipeline().items() if office == "Dana Point")
+    calls = [(local(1, 10), "callback")]
+    leads = {where: env.lead(where, calls=calls) for where in (
+        "Dana Point", " dana point", "Dana Point office", "Zelda, call 5552010001", "No location", None)}
+    for lead in leads.values():
+        env.flag(lead, "other")
+    env.run()
+    assert [env.tasks()[lead]["Office"] for lead in leads.values()] == [
+        "Dana Point", "Dana Point", "Dana Point", "Other office", "No location", "No location"]
+    rows = {office: row for (_, office), row in env.pipeline().items()}
+    assert set(rows) == {*OFFICES, "Other office", "No location"}
+    assert rows["Dana Point"][4] == left[4] + 3 and rows["Dana Point"][10] == left[10] + 3
+    assert rows["Dana Point"][12:14] == ["", ""]  # three spellings merged: no median of medians
+    # Nothing is lost: every count still adds up to the dashboard's All.
+    with transaction() as conn:
+        analytics = load_analytics(conn)
+    counts, m = analytics["counts"], analytics["metrics"]
+    closed = m["closed_by_reason"]
+    assert [sum(row[i] for row in rows.values()) for i in [*range(2, 12), *range(14, 19)]] == [
+        counts["new"], counts["cadence"], counts["attention"], counts["booked"], counts["closed"],
+        m["leads_created_today"], m["messages_sent"], m["messages_delivered"], m["calls_attempted"],
+        m["calls_reached"], closed["no_response"], closed["declined"], closed["insurance"],
+        closed["went_elsewhere"], closed["other"]]
 
 
 def load_offices():
@@ -241,8 +292,10 @@ def load_offices():
 
 def test_tasks_hold_every_lead_that_needs_a_person_and_nobody_else(env):
     base = [(local(3, 10), "no_answer"), (local(2, 14, 20), "callback"), (local(1, 9), "refused")]
-    flagged = env.lead("Laguna Niguel", calls=base, referred_by="Dr Lee - Lumbar fusion",
+    flagged = env.lead("Laguna Niguel", calls=base, stride_case_id=78,
                        texts=[(local(2, 9), "delivered"), (local(1, 9), "failed")])
+    env.db.execute("insert into stride_cases(practice_id,stride_id,referring_provider_id,"
+                   "referring_provider_name) values(%s,78,5,'Dr Lee')", (env.practice_id,))
     friday = datetime(2026, 12, 18, 16, tzinfo=TZ)
     env.flag(flagged, "case_change_asked", flagged=friday)
     silent = no_answer_lead(env)
@@ -324,6 +377,43 @@ def test_the_same_phone_later_declined_or_booked_is_not_chased_on_the_old_row(en
     assert {declined, booked, earlier} & set(env.tasks()) == {earlier}
 
 
+def test_do_not_contact_on_any_lead_of_the_phone_counts(env):
+    phones = [f"+1555{uuid4().int % 10**7:07d}" for _ in range(3)]
+    silent = [no_answer_lead(env, phone=phone) for phone in phones]
+    sweep()
+    long_ago = datetime.now(UTC) - timedelta(days=200)
+    env.lead(phone=phones[0], status="do_not_contact", cadence="terminated", created_at=long_ago)
+    env.lead(phone=phones[1], status="declined", cadence="terminated", created_at=long_ago,
+             call_opt_out=True)
+    env.lead(phone=phones[2], status="declined", cadence="terminated", created_at=long_ago)
+    env.run()
+    assert set(silent) & set(env.tasks()) == {silent[2]}
+
+
+def test_a_patient_who_was_reached_is_not_called_no_answer(env):
+    linked, callback, passed = [no_answer_lead(env, calls=[(local(3, 10), outcome)])
+                                for outcome in ("booking_link", "callback", "transferred")]
+    silent, texted = no_answer_lead(env), no_answer_lead(env)
+    env.db.execute("insert into sms_messages(lead_id,direction,body,occurred_at,delivery_status) "
+                   "values(%s,'inbound','secret-note',now(),'received')", (texted,))
+    sweep()
+    env.run()
+    tasks = env.tasks()
+    assert {tasks[lead]["Reason"] for lead in (linked, callback, passed, texted)} == {NO_BOOKING}
+    assert tasks[silent]["Reason"] == NO_ANSWER
+
+
+def test_a_malformed_review_gets_the_plain_title(env):
+    odd, fine = env.lead(), env.lead()
+    env.flag(odd, "other")
+    env.flag(fine, "sms_failed")
+    env.db.execute("update lead_reviews set code='from-the-future',details='[\"not an object\"]' "
+                   "where lead_id=%s", (odd,))
+    assert env.run() == {PIPELINE_TAB: "written", TASKS_TAB: "written"}
+    assert env.tasks()[odd]["Reason"] == "Needs review"
+    assert env.tasks()[fine]["Reason"] == "Text not delivered"
+
+
 def test_a_flagged_lead_who_asked_not_to_be_called_says_so(env):
     lead = env.lead(calls=[(local(1, 10), "callback")], call_opt_out=True)
     env.flag(lead, "sms_failed")
@@ -335,20 +425,29 @@ def test_a_flagged_lead_who_asked_not_to_be_called_says_so(env):
 def test_provider_text_is_never_a_formula(env):
     evil = '=IMPORTXML("http://x.test","//a")'
     lead = env.lead(referred_by="Dr Typed", stride_case_id=77)
-    env.db.execute("insert into stride_cases(practice_id,stride_id,referring_provider_name) "
-                   "values(%s,77,%s)", (env.practice_id, evil))
+    env.db.execute("insert into stride_cases(practice_id,stride_id,referring_provider_id,"
+                   "referring_provider_name) values(%s,77,5,%s)", (env.practice_id, evil))
     env.flag(lead, "other")
     env.run()
     assert env.tasks()[lead]["Referring Provider"] == evil
     assert "formulaValue" not in "".join(env.sheet.bodies)
 
 
+def test_a_provider_name_not_picked_from_strides_list_is_left_out(env):
+    lead = env.lead(stride_case_id=79)
+    env.db.execute("insert into stride_cases(practice_id,stride_id,referring_provider_name) "
+                   "values(%s,79,'typed words')", (env.practice_id,))
+    env.flag(lead, "other")
+    env.run()
+    assert env.tasks()[lead]["Referring Provider"] == ""
+
+
 def test_nothing_private_is_ever_sent(env, caplog):
-    leads = [env.lead(office, calls=[(local(1, 10), "callback")], status_reason="secret-note",
-                      referred_by=referred, last_call_outcome="callback")
-             for office, referred in zip(OFFICES, ["Zelda Quixote (self)", "555-201-0001", "Dr Ok"],
-                                         strict=True)]
-    for lead, code in zip(leads, ["name_changed", "dob_changed", "sms_front_desk"], strict=True):
+    codes = ["name_changed", "dob_changed", "sms_front_desk"] * 3
+    leads = [env.lead("Lumbar fusion Zelda", calls=[(local(1, 10), "callback")],
+                      status_reason="secret-note", referred_by=typed, last_call_outcome="callback")
+             for typed in REFERRED_BY]
+    for lead, code in zip(leads, codes, strict=True):
         env.flag(lead, code)
     no_answer_lead(env, status_reason="secret-note")
     sweep()
@@ -358,11 +457,11 @@ def test_nothing_private_is_ever_sent(env, caplog):
     phones = [r["phone_e164"] for r in env.db.execute(
         "select phone_e164 from leads where practice_id=%s", (env.practice_id,))]
     logged = json.dumps([[r.getMessage(), str(getattr(r, "details", ""))] for r in caplog.records])
-    for word in [*PRIVATE, "555-201", str(serial(date(1971, 3, 9))), *phones,
+    for word in [*PRIVATE, *REFERRED_BY, "Dr Lee", str(serial(date(1971, 3, 9))), *phones,
                  *(p[2:] for p in phones)]:
         assert word not in sent and word not in logged, word
     assert set(leads) <= set(env.tasks())
-    assert "Dr Ok" in sent
+    assert {row["Referring Provider"] for lead, row in env.tasks().items() if lead in leads} == {""}
 
 
 # --- somebody else's spreadsheet ---
@@ -427,10 +526,29 @@ def test_a_database_error_makes_no_google_call(env, monkeypatch):
     assert hub_feed._state["next"] == 1000.0 + RETRY_SECONDS
 
 
+def test_a_stuck_database_read_is_cut_off(env, monkeypatch, caplog):
+    monkeypatch.setattr(hub_feed, "DB_TIMEOUT", "100ms")
+    monkeypatch.setattr(hub_feed, "TASKS_SQL", "select pg_sleep(5)")
+    hub_feed.tick(get_settings(), clock=lambda: 1000.0)
+    assert "QueryCanceled" in str(caplog.records[-1].details) and env.sheet.requests == []
+    with transaction() as conn:  # only for that read, not for the pooled connection
+        assert conn.execute("show statement_timeout").fetchone()["statement_timeout"] == "0"
+
+
+def test_our_tabs_are_found_in_any_case(env):
+    env.sheet.add_tab("crm_pipeline")
+    env.sheet.add_tab("Crm_Tasks", [list(TASKS_HEADER)])
+    assert env.run() == {PIPELINE_TAB: "written", TASKS_TAB: "written"}
+    assert set(env.sheet.tabs) == {"crm_pipeline", "Crm_Tasks"}
+    assert len(env.sheet.rows("crm_pipeline")) > len(OFFICES)
+
+
 def test_a_second_worker_does_not_write(env):
     env.db.execute("select pg_advisory_lock(hashtext(%s))", (hub_feed.LOCK,))
     try:
         assert env.run() == {"lock": "failed"} and env.sheet.requests == []
+        with get_pool().connection() as conn:
+            assert conn.autocommit is False  # handed back as we found it
     finally:
         env.db.execute("select pg_advisory_unlock(hashtext(%s))", (hub_feed.LOCK,))
 
@@ -473,10 +591,18 @@ def test_each_sheet_mode_runs_the_feed_and_neither_failure_stops_the_other(env, 
     env.sheet.fail = {"/v4/": 500}
     _loop(monkeypatch, mode, lambda: synced.append(1))
     assert synced == [1]
+    # Set up wrong: the worker starts and syncs the lead Sheet, the feed stays off.
+    monkeypatch.setenv("HUB_SHEET_ID", "")
+    monkeypatch.setenv("HUB_FEED_MINUTES", "soon")
+    get_settings.cache_clear()
+    hub_feed._state["next"] = 0.0
+    calls = len(env.sheet.requests)
+    _loop(monkeypatch, mode, lambda: synced.append(1))
+    assert synced == [1, 1] and len(env.sheet.requests) == calls
     # Off (the default): no Google call.
     monkeypatch.setenv("HUB_FEED_ENABLED", "false")
     get_settings.cache_clear()
     hub_feed._state["next"] = 0.0
     calls = len(env.sheet.requests)
     _loop(monkeypatch, mode, lambda: synced.append(1))
-    assert synced == [1, 1] and len(env.sheet.requests) == calls
+    assert synced == [1, 1, 1] and len(env.sheet.requests) == calls

@@ -3440,5 +3440,9 @@ Independent reviewer and breaker (24 voice + 24 SMS chats) found, fixed here:
   service account as the lead Sheet, links from `DASHBOARD_PUBLIC_URL`.
 - No answer = `closed_no_response` with cadence `completed` (only the worker's sweep sets that pair), or the
   spent cadence just before it. Front desk, replaced and restarted-elsewhere closes are `terminated`.
+- After an independent breaker and reviewer: the typed "Referred by" and Location never go out (Stride's
+  provider, clinic name or a fixed label), a bad Hub setting keeps the feed off instead of stopping services,
+  yesterday's "Leads Created Today" is corrected, "No booking after all calls and texts" when the patient was
+  reached, do not contact on any lead of the phone counts.
 - Tests: `test_hub_feed.py`, `test_hub_feed_integration.py` (real gspread against `tests/fake_hub_sheet.py`).
   Not run against real Google Sheets, not deployed. Next: the client shares the sheet, then turn it on.

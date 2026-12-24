@@ -179,7 +179,8 @@ class FakeHub:
         (kind, args), = request.items()
         if kind == "addSheet":
             new = args["properties"]
-            if new["title"] in self.tabs or new["sheetId"] in {t["id"] for t in self.tabs.values()}:
+            titles = {title.casefold() for title in self.tabs}  # Google: the same in any case
+            if new["title"].casefold() in titles or new["sheetId"] in {t["id"] for t in self.tabs.values()}:
                 raise Refused("a sheet with that name or id already exists")
             grid = new["gridProperties"]
             self.tabs[new["title"]] = {"id": new["sheetId"], "rows": grid["rowCount"],

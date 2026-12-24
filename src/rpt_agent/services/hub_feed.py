@@ -4,7 +4,8 @@ Two tabs, written by the sheet-worker in both Sheet sync modes, off unless HUB_F
 
 - CRM_Pipeline: one row per Date + Office. The numbers are `load_analytics`, so they always equal the
   dashboard's Analytics page: the pipeline as it is now and running totals; only "Leads Created
-  Today" is daily. A run updates today's rows in place and never touches an earlier day's.
+  Today" is daily. A run updates today's rows in place; of earlier days it only corrects yesterday's
+  "Leads Created Today", for the leads created after that day's last run.
 - CRM_Tasks: every lead that needs a person right now, rewritten whole each run, so a lead that was
   booked, resolved or closed otherwise drops off. Needs Attention (STAGE_SQL), and leads whose every
   automated step ran with no answer, for HUB_NO_ANSWER_DAYS after that.
@@ -14,8 +15,8 @@ batchUpdate (all-or-nothing: the Hub never reads a half-written tab), and a tab 
 ours is refused. The database is read first, so a failed read leaves both tabs as they were.
 
 Patient data: a lead is its display id and a dashboard link. Reason is a fixed label, never stored
-words (status_reason, call summaries and review messages can carry names or a diagnosis). Values are
-typed cells, so a provider named "=IMPORTXML(...)" stays text.
+words (status_reason, call summaries and review messages can carry names or a diagnosis), and Office
+is a clinic's own name or a fixed label, never what was typed in Location. Values are typed cells, so a provider named "=IMPORTXML(...)" stays text.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from ..config import Settings
 from .analytics import load_analytics
 from .clinic_directory import Directory, load_directory
 from .google_sheet import SheetLayoutError, column_letter
-from .lead_review import describe
+from .lead_review import TITLES
 from .lead_stage import CLOSED_STATUSES, STAGE_SQL
 from .lead_status import _window_for
 
@@ -48,16 +49,20 @@ TASKS_HEADER = (
     "Best Time to Reach", "Deep Link",
 )
 NO_LOCATION = "No location"  # load_analytics' word for a lead with no office
+OTHER_OFFICE = "Other office"  # Location names no active clinic
 NO_ANSWER = "No answer after all calls and texts"
+NO_BOOKING = "No booking after all calls and texts"  # the patient did answer, text or ask for a call
 DO_NOT_CALL = " (do not call)"
 RETRY_SECONDS = 300
 # (connect, read) seconds per request: the lead Sheet sync waits behind this in the same loop.
 HTTP_TIMEOUT = (5, 20)
 FIRST_NEW_SHEET_ID = 718_260_001  # picked here so one batch can add a tab and fill it
 LOCK = "rpt:hub-feed"
+DB_TIMEOUT = "30s"  # per statement: a stuck read must not hold up the lead Sheet sync
 SERIAL_EPOCH = datetime(1899, 12, 30)  # noqa: DTZ001 - Google Sheets counts wall-clock days from here
 # An hour the patient texted at night is not an hour to phone them.
 CALLABLE_HOURS = range(8, 20)
+MEDIANS = (10, 11)  # their places in Feed.offices' cells
 
 # No answer = the worker's own close (cadence 'completed'), or STAGE_SQL's spent cadence just before
 # the worker gets to it. Every other close ('terminated': front desk, replaced row, declined, wrong
@@ -67,8 +72,11 @@ TASKS_SQL = f"""
 with staged as (
     select l.*, {STAGE_SQL} as stage from leads l
 ), picked as (
+    -- "Do not contact" is about the person, so it counts from any lead on the phone.
     select l.*, l.call_opt_out or l.status='do_not_contact' or exists(
-               select 1 from suppressed_numbers s where s.phone_e164=l.phone_e164) as do_not_call,
+               select 1 from suppressed_numbers s where s.phone_e164=l.phone_e164) or exists(
+               select 1 from leads d where d.practice_id=l.practice_id and d.phone_e164=l.phone_e164
+               and (d.status='do_not_contact' or d.call_opt_out)) as do_not_call,
            case when l.cadence_state='active' then coalesce(
                     (select max(coalesce(e.settled_at,e.executed_at,e.updated_at))
                        from outreach_events e where e.lead_id=l.id and e.status<>'skipped'),
@@ -79,27 +87,28 @@ with staged as (
         (l.status='closed_no_response' and l.cadence_state='completed')
         or (l.status<>all(%(closed_statuses)s) and l.cadence_state='active')))
 )
-select l.id, l.status, l.location, l.stage, l.full_name, l.referred_by, l.review_reason,
-       l.do_not_call, l.callback_requested_at, l.ended_at,
-       coalesce(l.review_flagged_at, l.ended_at) as lead_flagged_at,
-       r.code, r.message, r.details, r.flagged_at,
+select l.id, l.location, l.stage, l.full_name, l.do_not_call, l.callback_requested_at, l.ended_at,
+       r.code, coalesce(r.flagged_at, l.review_flagged_at, l.ended_at) as flagged_at,
+       -- Picked from Stride's provider list (it has an id). leads.referred_by is not used: it is
+       -- free text, and staff type names, body parts and phone numbers there.
        (select c.referring_provider_name from stride_cases c
          where c.practice_id=l.practice_id and c.stride_id=l.stride_case_id
-           and c.deleted_at is null) as stride_provider,
+           and c.referring_provider_id is not null and c.deleted_at is null) as provider,
        coalesce(calls.placed,0) + coalesce(texts.sent,0) as attempts,
        greatest(calls.last_placed, texts.last_sent) as last_attempt,
        calls.last_reached, texts.last_received
 from picked l
 left join lateral (
     -- The oldest open review: the one the dashboard card shows.
-    select code, message, details, flagged_at from lead_reviews
+    select code, flagged_at from lead_reviews
     where lead_id=l.id and resolved_at is null order by flagged_at, id limit 1
 ) r on l.stage='attention'
 left join lateral (
     -- executed_at is set even when a dispatch fails, so placed = the provider took it.
     select count(*) as placed, max(executed_at) as last_placed,
            max(executed_at) filter (
-               where outcome in ('booked','not_interested','callback','transferred')) as last_reached
+               where outcome in ('booked','not_interested','callback','transferred','booking_link')
+           ) as last_reached
     from outreach_events where lead_id=l.id and channel='call'
       and (status in ('attempted','delivered') or vapi_call_id is not null)
 ) calls on true
@@ -121,6 +130,13 @@ order by case when l.stage='attention' then coalesce(r.flagged_at, l.review_flag
               else l.ended_at end, l.id
 """
 
+# Yesterday as load_analytics counts today: a lead made after a day's last run is on no row of it.
+CREATED_YESTERDAY_SQL = """
+select l.location, count(*) as created from leads l join practices p on p.id=l.practice_id
+where (l.created_at at time zone p.timezone)::date = (now() at time zone p.timezone)::date - 1
+group by l.location
+"""
+
 log = logging.getLogger(__name__)
 
 
@@ -138,6 +154,7 @@ class HubBackend(Protocol):
 class Feed:
     now: datetime               # clinic time
     offices: dict[str, list]    # office -> its CRM_Pipeline cells from "New" to "Closed - Other"
+    created_yesterday: dict[str, int]
     tasks: list[list]
 
 
@@ -145,6 +162,7 @@ class Feed:
 
 
 def load_feed(conn, settings: Settings) -> Feed:
+    conn.execute("select set_config('statement_timeout',%s,true)", (DB_TIMEOUT,))
     practice = conn.execute(
         "select p.id,p.timezone,ps.business_hours,ps.holidays,now() as now from practices p "
         "left join practice_settings ps on ps.practice_id=p.id where p.slug=%s",
@@ -159,18 +177,37 @@ def load_feed(conn, settings: Settings) -> Feed:
         "closed_statuses": sorted(CLOSED_STATUSES),
         "no_answer_days": settings.hub_no_answer_days,
     }).fetchall()
+    created = {name: 0 for name in [*(c.name.strip() for c in directory.clinics), NO_LOCATION,
+                                    OTHER_OFFICE]}
+    for row in conn.execute(CREATED_YESTERDAY_SQL).fetchall():
+        created[_office(row["location"], directory)] += row["created"]
     base_url = settings.dashboard_public_url.rstrip("/").removesuffix("/login")
-    return Feed(now, _offices(analytics, directory),
+    return Feed(now, _offices(analytics, directory), created,
                 [_task(row, directory, practice, now, base_url) for row in rows])
 
 
+def _office(location: str | None, directory: Directory) -> str:
+    """The clinic's own name for whatever was typed in Location, else a fixed label."""
+    typed = (location or "").strip()
+    if typed in {"", NO_LOCATION}:
+        return NO_LOCATION
+    clinic = directory.clinic(typed)
+    return clinic.name.strip() if clinic else OTHER_OFFICE
+
+
 def _offices(analytics: dict, directory: Directory) -> dict[str, list]:
-    """Active clinics first (a row even with no leads), then any other office leads name."""
-    found = analytics["counts_by_location"]
-    clinics = [clinic.name.strip() for clinic in directory.clinics]
-    others = sorted(set(found) - set(clinics), key=lambda name: (name == NO_LOCATION, name))
-    return {name: _counts(found[name], analytics["metrics_by_location"][name])
-            if name in found else _no_leads() for name in [*clinics, *others]}
+    """Active clinics first (a row even with no leads), then leads with another or no office."""
+    offices: dict[str, list] = {}
+    for location, counts in analytics["counts_by_location"].items():
+        office = _office(location, directory)
+        cells = _counts(counts, analytics["metrics_by_location"][location])
+        if office in offices:  # "Dana Point" and "dana point": counts add up, medians do not
+            cells = [None if index in MEDIANS else old + new
+                     for index, (old, new) in enumerate(zip(offices[office], cells, strict=True))]
+        offices[office] = cells
+    names = [clinic.name.strip() for clinic in directory.clinics]
+    names += [name for name in (OTHER_OFFICE, NO_LOCATION) if name in offices]
+    return {name: offices.get(name) or _no_leads() for name in names}
 
 
 def _counts(counts: dict, metrics: dict) -> list:
@@ -187,30 +224,26 @@ def _counts(counts: dict, metrics: dict) -> list:
 
 def _no_leads() -> list:
     """Zero counts; a median of nothing is blank, not 0."""
-    return [0] * 10 + [None, None] + [0] * 5
+    return [None if index in MEDIANS else 0 for index in range(17)]
 
 
 def _task(row: dict, directory: Directory, practice: dict, now: datetime, base_url: str) -> list:
     tz = now.tzinfo
     attention = row["stage"] == "attention"
     if attention:
-        # The dashboard card's title: a fixed label. A lead flagged before reviews had rows gets
-        # the same legacy card there.
-        review = {"code": row["code"], "message": row["message"] or row["review_reason"],
-                  "details": row["details"]}
-        reason = describe(review, row)["title"]
-        since = row["flagged_at"] or row["lead_flagged_at"]
+        reason, since = TITLES.get(row["code"], TITLES["other"]), row["flagged_at"]
         # Staff still have to settle the card, but must not phone someone who asked us not to.
         if row["do_not_call"]:
             reason += DO_NOT_CALL
     else:
-        reason, since = NO_ANSWER, row["ended_at"]
+        reached = row["last_reached"] or row["last_received"] or row["callback_requested_at"]
+        reason, since = NO_BOOKING if reached else NO_ANSWER, row["ended_at"]
     clinic = directory.clinic_or_default(row["location"])
     hours = (clinic.front_desk_hours if clinic else None) or practice["business_hours"] or {}
     last_attempt = row["last_attempt"]
     return [
         f"RPT-{str(row['id']).split('-')[0].upper()}",  # the id staff see (routes/dashboard._lead)
-        (row["location"] or "").strip() or NO_LOCATION,
+        _office(row["location"], directory),
         "Needs Attention" if attention else "Closed",
         reason,
         _next_working_day(since.astimezone(tz).date(), hours, practice["holidays"] or []),
@@ -229,23 +262,18 @@ def _next_working_day(day: date, hours: dict, holidays: list) -> date | None:
         try:
             if _window_for(hours, holidays, candidate):
                 return candidate
-        except (KeyError, TypeError, ValueError):  # a staff-typed bad value reads as closed
+        except (AttributeError, KeyError, TypeError, ValueError):  # a staff-typed bad value reads as closed
             continue
     return None
 
 
 def _provider(row: dict) -> str | None:
-    """Stride's referring provider for the lead's case, else the name staff typed in "Referred by".
-
-    That one is free text, so only the name part goes out ("Dr Lee - knee pain" -> "Dr Lee"), and
-    nothing when it holds a phone number / date or the patient's own name.
-    """
-    if row["stride_provider"] and row["stride_provider"].strip():
-        return row["stride_provider"].strip()
-    name = re.split(r"\s[-\u2013\u2014]+\s|[;:(\n]", row["referred_by"] or "", maxsplit=1)[0].strip()
-    patient = set(re.findall(r"\w+", (row["full_name"] or "").casefold()))
-    if len(re.findall(r"\d", name)) >= 6 or (
-            patient and patient <= set(re.findall(r"\w+", name.casefold()))):
+    """Stride's referring provider for the lead's case; nothing if it holds the patient's name, a
+    number or an email."""
+    name = (row["provider"] or "").strip()
+    patient = re.findall(r"\w+", (row["full_name"] or "").casefold())
+    if "@" in name or len(re.findall(r"\d", name)) >= 6 or (
+            patient and {patient[0], patient[-1]} <= set(re.findall(r"\w+", name.casefold()))):
         return None
     return name or None
 
@@ -276,18 +304,19 @@ def _hour(value: datetime) -> str:
 
 def write_feed(backend: HubBackend, feed: Feed) -> dict[str, str]:
     """Write both tabs, each on its own: {tab: "written" | "refused" | "failed"}."""
-    tabs = backend.tabs()
+    # Google treats tab names as the same in any case, so "crm_tasks" is our tab.
+    tabs = {title.casefold(): tab for title, tab in backend.tabs().items()}
     plans = {PIPELINE_TAB: (PIPELINE_HEADER, _pipeline_requests),
              TASKS_TAB: (TASKS_HEADER, _task_requests)}
-    existing = [name for name in plans if name in tabs]
-    values = dict(zip(existing, backend.read_values(
-        [_range(name, tabs[name], len(plans[name][0])) for name in existing]), strict=True)
-    ) if existing else {}
+    found = {name: tabs[name.casefold()] for name in plans if name.casefold() in tabs}
+    values = dict(zip(found, backend.read_values(
+        [_range(tab, len(plans[name][0])) for name, tab in found.items()]), strict=True)
+    ) if found else {}
     taken = {tab["sheetId"] for tab in tabs.values()}
     results = {}
     for name, (header, build) in plans.items():
         try:
-            requests, tab, rows = _prepare(name, header, tabs.get(name), values.get(name, []), taken)
+            requests, tab, rows = _prepare(name, header, found.get(name), values.get(name, []), taken)
             backend.batch_update(requests + build(feed, tab, rows))
             results[name] = "written"
         except SheetLayoutError as exc:
@@ -324,11 +353,14 @@ def _prepare(name: str, header: tuple[str, ...], tab: dict | None, rows: list[li
 
 
 def _pipeline_requests(feed: Feed, tab: dict, rows: list[list]) -> list[dict]:
-    today = feed.now.date()
+    today, yesterday = feed.now.date(), feed.now.date() - timedelta(days=1)
     offices = dict(feed.offices)
     requests, written = [], set()
     for index, row in enumerate(rows[1:], 1):
         office = str(row[1]).strip() if len(row) > 1 else ""
+        if office in feed.created_yesterday and _is_day(row[0], yesterday):
+            requests.append(_cells(tab, index, [[feed.created_yesterday[office]]],
+                                   column=PIPELINE_HEADER.index("Leads Created Today")))
         if not office or not _is_day(row[0], today):
             continue
         # An office with a row from earlier today but no leads any more (their location was
@@ -383,12 +415,13 @@ def _number(value: float, kind: str, pattern: str) -> dict[str, Any]:
             "userEnteredFormat": {"numberFormat": {"type": kind, "pattern": pattern}}}
 
 
-def _cells(tab: dict, first: int, rows: list, *, end: int | None = None) -> dict[str, Any]:
+def _cells(tab: dict, first: int, rows: list, *, end: int | None = None,
+           column: int = 0) -> dict[str, Any]:
     """Our columns of rows `first`.. (0-based), and nothing to the right of them."""
     return {"updateCells": {
         "range": {"sheetId": tab["sheetId"], "startRowIndex": first,
                   "endRowIndex": end or first + len(rows),
-                  "startColumnIndex": 0, "endColumnIndex": len(rows[0])},
+                  "startColumnIndex": column, "endColumnIndex": column + len(rows[0])},
         "rows": [{"values": [_cell(value) for value in row]} for row in rows],
         "fields": "userEnteredValue,userEnteredFormat.numberFormat"}}
 
@@ -398,10 +431,10 @@ def _grow(tab: dict, dimension: str, length: int) -> list[dict]:
                                  "length": length}}] if length > 0 else []
 
 
-def _range(name: str, tab: dict, width: int) -> str:
+def _range(tab: dict, width: int) -> str:
     # A range past the grid's last column is an error, and a new tab may be narrower than ours.
     last = min(width, tab["gridProperties"]["columnCount"])
-    return f"'{name}'!A1:{column_letter(last - 1)}{tab['gridProperties']['rowCount']}"
+    return f"'{tab['title']}'!A1:{column_letter(last - 1)}{tab['gridProperties']['rowCount']}"
 
 
 class GoogleHubBackend:
@@ -413,7 +446,7 @@ class GoogleHubBackend:
         self.http = gspread.service_account(
             filename=settings.google_sheet_credentials_file).http_client
         self.http.set_timeout(HTTP_TIMEOUT)
-        self.sheet_id = settings.hub_sheet_id
+        self.sheet_id = settings.hub_sheet_id.strip()
 
     def tabs(self) -> dict[str, dict[str, Any]]:
         meta = self.http.fetch_sheet_metadata(self.sheet_id, {
@@ -438,38 +471,44 @@ def run(settings: Settings) -> dict[str, str]:
 
     with get_pool().connection() as conn:
         conn.autocommit = True
-        if not conn.execute("select pg_try_advisory_lock(hashtext(%s)) as ok",
-                            (LOCK,)).fetchone()["ok"]:
-            return {"lock": "failed"}
         try:
-            with conn.transaction():
-                feed = load_feed(conn, settings)
-            # A new client each run: it is only every HUB_FEED_MINUTES, and it picks up a new key file.
-            results = write_feed(GoogleHubBackend(settings), feed)
+            if not conn.execute("select pg_try_advisory_lock(hashtext(%s)) as ok",
+                                (LOCK,)).fetchone()["ok"]:
+                return {"lock": "failed"}
+            try:
+                with conn.transaction():
+                    feed = load_feed(conn, settings)
+                # A new client each run: it is only every HUB_FEED_MINUTES, and it picks up a new key file.
+                results = write_feed(GoogleHubBackend(settings), feed)
+            finally:
+                conn.execute("select pg_advisory_unlock(hashtext(%s))", (LOCK,))
         finally:
-            conn.execute("select pg_advisory_unlock(hashtext(%s))", (LOCK,))
             conn.autocommit = False  # hand the pooled connection back as we found it
     log.info("hub_feed_run", extra={"event": "hub_feed_run", "details": {
         "offices": len(feed.offices), "tasks": len(feed.tasks), "tabs": results}})
     return results
 
 
-_state = {"next": 0.0}
+_state: dict[str, Any] = {"next": 0.0, "errors": []}
 
 
 def tick(settings: Settings, *, clock=time.monotonic) -> None:
     """At start, then every HUB_FEED_MINUTES. Never raises: the lead Sheet sync goes on."""
     now = clock()
-    if not settings.hub_feed_enabled or now < _state["next"]:
+    if settings.hub_feed_enabled is False or now < _state["next"]:
         return
-    _state["next"] = now + settings.hub_feed_minutes * 60
+    _state["next"] = now + RETRY_SECONDS
     try:
-        failed = "failed" in run(settings).values()
+        errors = settings.hub_feed_errors()
+        if errors:
+            if errors != _state["errors"]:  # once, not every few minutes
+                log.error("hub_feed_not_configured", extra={"event": "hub_feed_not_configured",
+                                                            "details": {"errors": errors}})
+        elif "failed" not in run(settings).values():
+            _state["next"] = now + settings.hub_feed_minutes * 60
+        _state["errors"] = errors
     except Exception as exc:  # noqa: BLE001 - see above
         _log_failure(exc)
-        failed = True
-    if failed:
-        _state["next"] = min(_state["next"], now + RETRY_SECONDS)
 
 
 def _log_failure(exc: Exception, **details: Any) -> None:
