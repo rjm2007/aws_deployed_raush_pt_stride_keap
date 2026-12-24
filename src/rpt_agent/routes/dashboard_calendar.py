@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..db import transaction
 from ..observability import WorkflowTrace
 from ..services import appointment_views, slot_booking
-from ..services.staff_access import can_see_lead
+from ..services.staff_access import FULL_ACCESS, can_see_lead
 from .dashboard import Actor, _audit
 
 router = APIRouter(prefix="/api/v1/dashboard", tags=["dashboard"])
@@ -58,8 +58,9 @@ def appointment_calendar(actor: Actor, start: date, end: date, lead_id: UUID | N
         lower, upper = calendar_window(start, end, timezone)
         tables = appointment_views.optional_tables(conn)
         records, truncated = appointment_views.load_records(
-            conn, actor.practice_id, scope=actor.scope, lower=lower, upper=upper,
-            lead_ids=lead_ids, limit=MAX_RECORDS,
+            # A lead they may open shows every visit it has, as on the lead's page (owner, 2026-12-24).
+            conn, actor.practice_id, scope=FULL_ACCESS if lead_ids else actor.scope,
+            lower=lower, upper=upper, lead_ids=lead_ids, limit=MAX_RECORDS,
         )
         practitioners = []
         if tables["booking"]:

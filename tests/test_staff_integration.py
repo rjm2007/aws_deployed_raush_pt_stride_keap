@@ -391,6 +391,17 @@ def test_the_team_api_refuses_unreadable_addresses(team, email):
         assert response.status_code in (403, 422), (path, response.text)
 
 
+@pytest.mark.parametrize("sub,status", [
+    ("104738291", 200), ("!A~z-9", 200), ("x" * 255, 200), ("x" * 256, 422), ("", 422), ("a b", 422), ("a\n", 422),
+    ("a\x7f", 422), ("\u00e9", 422), ("a\u200b", 422),
+])
+def test_a_google_account_id_is_plain_visible_ascii(team, sub, status):
+    """The id is what links a person for good: two that look alike must not both be possible."""
+    team.db.execute("update staff_users set google_sub=null where id=%s", (team.dana,))
+    response = team.google(sub=sub)
+    assert response.status_code == status, response.text
+
+
 def test_a_person_with_a_closed_office_can_still_be_changed(team):
     offices = team.ids["offices"]
     dana, laguna, viejo = (offices[name] for name in ("Dana Point", "Laguna Niguel", "Mission Viejo"))

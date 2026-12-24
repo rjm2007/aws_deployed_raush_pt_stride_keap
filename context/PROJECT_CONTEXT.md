@@ -3447,4 +3447,7 @@ Independent reviewer and breaker (24 voice + 24 SMS chats) found, fixed here:
   offices included; `db.py` turns Postgres JIT off and the lead list filters each table once (3.5 s to 0.4 s with
   5,000 leads, 10,000 Stride patients and 50,000 visits); closed offices can be kept on the Team page;
   `rpt staff-add` changes only what is named.
-- Owner's decision: a person who may open a lead sees all its visits, also of another office or service.
+- Owner's decision: a person who may open a lead sees all its visits, also of another office or service
+  (Overview, the Appointments tab, the assistant).
+- After the second round: a case naming two services is for people with either, a full service name or alias
+  among other words counts ("PT eval"), and Postgres and Python treat pasted spaces alike.

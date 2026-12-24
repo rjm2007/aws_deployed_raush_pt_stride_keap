@@ -28,6 +28,8 @@ from .staff_access import (
     FEMALE_SQL_PATTERN,
     MALE_SQL_PATTERN,
     PELVIC_SQL_PATTERN,
+    SEPARATORS_SQL_PATTERN,
+    SPACES_PATTERN,
     VAGUE_WORDS,
     AccessScope,
 )
@@ -167,6 +169,14 @@ class Clinic:
         return tuple(t for t in self.therapists if service.name in t.services)
 
 
+_SEPARATORS = re.compile(SEPARATORS_SQL_PATTERN.replace(r"\m", r"\b").replace(r"\M", r"\b"))
+
+
+def _spaced(value: str | None) -> str:
+    """Lower case, one plain space between words, none around them (staff_access._spaced)."""
+    return re.sub(SPACES_PATTERN, " ", str(value or "").lower()).strip(" ")
+
+
 def _letters(value: str | None) -> str:
     return " ".join(re.sub(r"[^a-z]", " ", str(value or "").lower()).split())
 
@@ -258,10 +268,10 @@ class Directory:
     def clinic(self, name: str | None) -> Clinic | None:
         """The clinic a lead names: exact (any case), else the one clinic whose name is in the words
         ("dana point office"); None when unknown or empty."""
-        wanted = str(name or "").strip().lower()
+        wanted = _spaced(name)
         if not wanted:
             return None
-        exact = next((c for c in self.clinics if c.name.strip().lower() == wanted), None)
+        exact = next((c for c in self.clinics if _spaced(c.name) == wanted), None)
         if exact:
             return exact
         words = f" {_letters(wanted)} "
@@ -316,25 +326,31 @@ class Directory:
     def access_services(self, text: str | None) -> list[int]:
         """The ids of the services a case really names, none when it is empty or unclear: who may see
         the lead (staff_access.py, whose SQL must say the same). Booking uses `service` instead."""
-        wanted = str(text or "").strip().lower()
+        wanted = _spaced(text)
         if not wanted:
             return []
-        pelvic = [s for s in self.services if any(map(is_pelvic, (s.name, *s.aliases)))]
+        pelvic = [s.id for s in self.services if any(map(is_pelvic, (s.name, *s.aliases)))]
         gender = gender_of(wanted)
-        if is_pelvic(wanted) and gender is None:
-            return [s.id for s in pelvic]
-        exact = [s.id for s in self.services
-                 if s.name.lower() == wanted or wanted in (a.lower() for a in s.aliases)]
+        exact = [s.id for s in self.services if wanted in map(_spaced, (s.name, *s.aliases))]
         if exact:
-            return exact
+            return sorted(pelvic if is_pelvic(wanted) and gender is None else exact)
+        found, rest = set(), wanted
         if is_pelvic(wanted):
-            return [s.id for s in pelvic if gender_of(s.name) in (None, gender)]
-        words = _letters(wanted)
-        if not any(len(word) >= 4 and not any(vague.startswith(word) for vague in VAGUE_WORDS)
-                   for word in words.split()):
-            return []
-        found = [s.id for s in self.services if f" {words}" in f" {_letters(s.name)}"]
-        return found if len(found) == 1 else []
+            found = {s.id for s in self.services if s.id in pelvic
+                     and (gender is None or gender_of(s.name) in (None, gender))}
+            # "PT and pelvic floor" also names PT; "pelvic PT" does not.
+            rest = " ".join(part for part in _SEPARATORS.split(str(text).lower()) if not is_pelvic(part))
+        words = _letters(rest)
+        contained = {s.id for s in self.services
+                     if any(name and f" {name} " in f" {words} " for name in map(_letters, (s.name, *s.aliases)))}
+        if contained:
+            return sorted(found | contained)
+        if any(len(word) >= 4 and not any(vague.startswith(word) for vague in VAGUE_WORDS)
+               for word in words.split()):
+            shortened = [s.id for s in self.services if f" {words}" in f" {_letters(s.name)}"]
+            if len(shortened) == 1:
+                found.update(shortened)
+        return sorted(found)
 
     def service_by_id(self, service_id: int) -> Service | None:
         return next((s for s in self.services if s.id == service_id), None)

@@ -5,6 +5,7 @@ and at no office (NO), each with its own mark in every text. Needs TEST_DATABASE
 """
 
 import json
+import random
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -336,13 +337,18 @@ def test_a_visits_service_is_its_own_then_its_patients(service_world):  # noqa: 
                                   "appointment-calendar", params=CALENDAR)
         return "stride:800" in body.text
 
-    db.execute("insert into stride_cases(practice_id,stride_id,title) values(%s,50,'Pelvic pain')", (ids["practice"],))
+    db.execute("insert into stride_cases(practice_id,stride_id,title) values(%s,50,'Pelvic pain'),"
+               "(%s,51,'Physical Therapy / pelvic floor'),(%s,52,'Physical Therapy - left knee')", (ids["practice"],) * 3)
     for visit, therapy, pelvic in [
         ({"type_id": 1572, "name": "whatever"}, False, True),
         ({"type_id": 1452, "name": CASES["PF"]}, True, False),        # Stride's type id decides
         ({"name": "Pelvic follow-up"}, False, True),
         ({"name": "Follow-up", "case": 50}, False, True),
         ({"name": "Evaluation"}, True, True),                         # not our "Pelvic Health Evaluation"
+        ({"name": "Physical"}, True, True),                           # a type counts by its whole name only
+        ({"name": "Physical Therapy Follow-up", "case": 50}, False, True),
+        ({"name": "Follow-up", "case": 51}, True, True),              # a case naming two services
+        ({"name": "Follow-up", "case": 52}, True, False),
         ({}, True, True),
     ]:
         assert (seen(["PT"], **visit), seen(["PF", "PM"], **visit)) == (therapy, pelvic), visit
@@ -385,6 +391,16 @@ def named(service_world):  # noqa: F811
     *[(case, {"PF"}) for case in ("female pelvic", "Women's pelvic health", "womens health", "pelvic for women")],
     *[(case, {"PM"}) for case in ("male pelvic", "Pelvic Health Male", "mens pelvic floor")],
     *[(case, {"PT"}) for case in ("PT", "ortho", "Physical Therapy", "physical therapy eval", "Physical")],
+    # A whole name or alias among other words, and pasted spaces.
+    *[(case, {"PT"}) for case in ("Physical Therapy - left knee", "Physical Therapy evaluation", "PT eval",
+                                  "aquatic PT", "Physical\u00a0Therapy", "\u3000Physical\vTherapy ")],
+    ("womens health referral", {"PF"}),
+    # Two services: whoever has either. One pelvic service written with PT words stays pelvic.
+    *[(case, {"PT", "PF", "PM"}) for case in ("Physical Therapy / Pelvic Health", "PT and pelvic floor", "pelvic, PT",
+                                              "PT & pelvic", "pelvic floor + ortho", "PT\npelvic floor")],
+    ("PT and female pelvic", {"PT", "PF"}), ("womens health and PT", {"PT", "PF"}),
+    *[(case, {"PF", "PM"}) for case in ("physical therapy  - pelvic", "Pelvic floor physical therapy",
+                                        "Physical Therapy - Pelvic / left hip")],
     # No service really named: everybody at the office, or nobody would look after the patient.
     *[(case, {"PT", "PF", "PM"}) for case in ("-", ".", "health", "Evaluation", "eval", "therapy", "e", "n/a", "tbd",
                                               "male", "female", "knee", "new patient", "hip / pelvis")],
@@ -401,7 +417,34 @@ CASE_TEXTS = ["-", ".", "health", "eval", "PT", "Physical Therapy - Pelvic", "pe
               "physical", "massage", "women's pelvic health", "womens health", "mens", "-- /", "therapy evaluation",
               None, "", " ", "Physical Therapy", " physical therapy ", "Therapy", "Ortho", "ORTHO", "knee", "pelvic",
               "Pelvic floor", "pelvis", "female pelvic", "male pelvic floor", "pelvic for women", "Pelvic male female",
-              "Pelvic Health Evaluation", "pelvic health evaluation - female", "evaluation", "Male", "50%", "a_b", "e"]
+              "Pelvic Health Evaluation", "pelvic health evaluation - female", "evaluation", "Male", "50%", "a_b", "e",
+              "PT and pelvic floor", "Physical Therapy / Pelvic Health", "PT\npelvic", "PT eval", "sand/pelvic",
+              "Physical\u00a0Therapy", "\u3000pelvic\vfloor\u3000", "physical  therapy  -  pelvic", "womens\u2003health"]
+
+
+def _case_seen_by(world, case):  # noqa: F811
+    lead = world.ids["PT"].lead
+    world.db.execute("update leads set lead_type=%s where id=%s", (case, lead))
+    return {key for key in CASES_WITH_A_SERVICE
+            if world.call(world.who("DP", services=[key]), "GET", f"leads/{lead}").status_code == 200}
+
+
+def test_a_shortened_name_counts_only_when_it_fits_one_service(service_world):  # noqa: F811
+    db, everyone = service_world.db, set(CASES_WITH_A_SERVICE)
+    db.execute("update case_types set name='Sports Rehab Knee',aliases='{}' where name=%s", (CASES["PT"],))
+    assert _case_seen_by(service_world, "sports rehab") == {"PT"}
+    db.execute("update case_types set name='Sports Rehab Hip',aliases='{}' where name=%s", (CASES["PM"],))
+    assert _case_seen_by(service_world, "sports rehab") == everyone
+    _same_services(service_world)
+
+
+def test_a_service_is_pelvic_by_an_alias_alone(service_world):  # noqa: F811
+    service_world.db.execute("update case_types set name='Specialist Care',aliases=array['pelvic floor'] where name=%s",
+                             (CASES["PM"],))
+    assert _case_seen_by(service_world, "pelvic pain") == {"PF", "PM"}
+    assert _case_seen_by(service_world, "male pelvic pain") == {"PM"}
+    assert _case_seen_by(service_world, "Specialist Care") == {"PM"}
+    _same_services(service_world)
 
 
 def test_the_sql_services_of_a_case_are_the_directorys_with_the_demos_names(named):
@@ -416,13 +459,31 @@ def test_the_sql_services_of_a_case_are_the_directorys(service_world, pelvic_act
     _same_services(service_world)
 
 
+SPACES = " \t\n\v\f\r\x1c\x1f\x85\u00a0\u1680\u2003\u2028\u202f\u3000"
+WORDS = ["PT", "pt", "Physical", "Therapy", "Physical Therapy", "physical therapy - pelvic", "Pelvic", "pelvic floor",
+         "pelvis", "Health", "evaluation", "Initial Evaluation", "ortho", "female", "Male", "women's", "womens health",
+         "mens", "knee", "Dana Point", "Mission", "Viejo", "Laguna Niguel", "office", "massage", "e", "50%", "a_b"]
+JOINS = ["/", " / ", "\\", "|", ", ", ";", " & ", "+", " and ", " OR ", " plus ", " with ", " - ", " \u2013 ", "-", "(", ")",
+         "and", "\n", *SPACES, *(space * 2 for space in SPACES)]
+
+
+def _generated(count):
+    pick = random.Random(20261224)  # the same texts on every run
+    for _ in range(count):
+        words = [pick.choice(WORDS) for _ in range(pick.randint(1, 4))]
+        text = "".join(pick.choice([" ", *JOINS]) + word for word in words) + pick.choice(["", *JOINS])
+        yield text if pick.random() < 0.5 else text.strip()
+
+
 def _same_services(world):  # noqa: F811
     db, practice = world.db, world.ids["practice"]
     directory = load_directory(db, practice)
-    for text in CASE_TEXTS:
-        row = db.execute("select " + services_named_sql("x.p", "x.t") + " as ids "
-                         "from (select %s::bigint as p,%s::text as t) x", (practice, text)).fetchone()
-        assert sorted(row["ids"]) == sorted(directory.access_services(text)), repr(text)
+    rows = db.execute("select x.t," + services_named_sql("x.p", "x.t") + " as ids "
+                      "from (select %s::bigint as p,unnest(%s::text[]) as t) x",
+                      (practice, [*CASE_TEXTS, *_generated(4000)])).fetchall()
+    assert len(rows) > 4000
+    for row in rows:
+        assert sorted(row["ids"]) == directory.access_services(row["t"]), repr(row["t"])
 
 
 def _case_for_the_rest(world):  # noqa: F811
@@ -541,6 +602,9 @@ def test_a_visit_belongs_to_the_clinic_it_is_at(world):  # noqa: F811
     theirs = world.call(world.who("LN"), "GET", "appointment-calendar", params=CALENDAR)
     assert all(v["id"] != visit["id"] for v in theirs.json()["appointments"])
     assert world.call(world.who("LN"), "GET", f"leads/{ln.booked}").json()["booking"]["location"] == "Dana Point"
+    tab = world.call(world.who("LN"), "GET", "appointment-calendar", params={**CALENDAR, "lead_id": str(ln.booked)}).json()
+    assert [(v["id"], v["location"]) for v in tab["appointments"]] == [(visit["id"], "Dana Point")]
+    assert {slot["location"] for slot in tab["open_slots"]} == {"Laguna Niguel"}
 
 
 def test_a_lead_you_may_open_shows_all_its_visits_the_calendar_only_yours(service_world):  # noqa: F811
@@ -559,6 +623,12 @@ def test_a_lead_you_may_open_shows_all_its_visits_the_calendar_only_yours(servic
     assert page.status_code == 200 and page.json()["booking"]["case_title"] == CASES["PF"], page.text
     assert [visit["id"] for visit in page.json()["appointments"]] == [lead.booking]
     assert not on_calendar(therapy) and on_calendar(pelvic)
+    # The lead's Appointments tab is the calendar asked for one lead: all its visits, still only their open times.
+    asked = {**CALENDAR, "lead_id": str(lead.booked)}
+    tab = service_world.call(therapy, "GET", "appointment-calendar", params=asked).json()
+    assert [v["id"] for v in tab["appointments"]] == [f"booking:{lead.booking}"]
+    assert {slot["practitioner_name"] for slot in tab["open_slots"]} == {"Joe Smith"}
+    assert service_world.call(pelvic, "GET", "appointment-calendar", params=asked).json()["appointments"] == []
     assert service_world.call(pelvic, "GET", f"leads/{lead.booked}").status_code == 404
 
 
@@ -605,6 +675,18 @@ def test_closing_offices_does_not_hand_their_visits_to_the_last_one(world):  # n
     by_id = {visit["id"]: visit["location"] for visit in everyone}
     assert by_id["stride:890"] == "Fulton PT"  # not labelled as the last clinic either
     assert set(marks_in(json.dumps(everyone))) == set(OFFICES)
+
+
+def test_a_stride_visit_at_a_closed_clinic_is_not_its_neighbours(world):  # noqa: F811
+    """Its location name says the closed clinic; the Stride id now fits the open one alone."""
+    db, ids = world.db, world.ids
+    db.execute("update booking_locations set stride_location_id=case id when %s then 41 when %s then 42 else 43 end",
+               (ids["DP"].office_id, ids["LN"].office_id))
+    db.execute("update booking_locations set is_active=false where id=%s", (ids["MV"].office_id,))
+    db.execute("update stride_appointments set location_id=41,location_name='Rausch PT - Mission Viejo' where stride_id=801")
+    for who, sees in (("DP", False), ("MV", False), ("ALL", True)):
+        body = world.call(world.who(who), "GET", "appointment-calendar", params=CALENDAR).text
+        assert ("stride:801" in body) is sees, who
 
 
 def test_the_location_filter_does_not_tell_of_visits_elsewhere(world):  # noqa: F811
@@ -700,7 +782,7 @@ LOCATIONS = [
     "dana  point", "Dana-Point", "Danapoint", "Dana", "Point", "Dana Point / Mission Viejo", "Mission Viejo\n",
     "Laguna Niguel (new)", "laguna", "Closed Clinic", "Closed Clinic Dana Point", "Niguel Laguna", "123", "ß Dana Point",
     "Dana Point2", "xDana Point", "Dana%Point", "Dana_Point", "Dana Point North", "dana point north side",
-    "Dana\u00a0Point", "\u00a0Dana Point\u00a0", "Dana Point\u2003",
+    "Dana\u00a0Point", "\u00a0Dana Point\u00a0", "Dana Point\u2003", "\u3000Dana\vPoint", "\v123\u3000", "1\u00a0 2",
 ]
 
 
@@ -710,13 +792,17 @@ def test_the_sql_office_of_a_lead_is_the_directorys(world):  # noqa: F811
                "(%s,'Closed Clinic',9,'America/Los_Angeles',false),"
                "(%s,'Dana Point North',9,'America/Los_Angeles',true),"
                "(%s,' Spaced Name ',9,'America/Los_Angeles',true),"
-               "(%s,'123',9,'America/Los_Angeles',true)", (practice,) * 4)
+               "(%s,'123',9,'America/Los_Angeles',true),(%s,'1 2',9,'America/Los_Angeles',true)", (practice,) * 5)
     directory = load_directory(db, practice)
-    for text in [*LOCATIONS, "spaced name", "Spaced Name", "at spaced name"]:
-        row = db.execute("select " + clinic_named_sql("x.p", "x.t") + " as id "
-                         "from (select %s::bigint as p,%s::text as t) x", (practice, text)).fetchone()
-        clinic = directory.clinic(text)
-        assert row["id"] == (clinic.id if clinic else None), repr(text)
+    for text in ("\v123\u3000", "1\u00a0 2"):  # no letters: only the whole name can match
+        assert directory.clinic(text), repr(text)
+    rows = db.execute("select x.t," + clinic_named_sql("x.p", "x.t") + " as id "
+                      "from (select %s::bigint as p,unnest(%s::text[]) as t) x",
+                      (practice, [*LOCATIONS, "spaced name", "Spaced Name", "at spaced name", *_generated(4000)])).fetchall()
+    assert len(rows) > 4000
+    for row in rows:
+        clinic = directory.clinic(row["t"])
+        assert row["id"] == (clinic.id if clinic else None), repr(row["t"])
 
 
 def test_a_closed_office_gives_access_to_nothing(world):  # noqa: F811

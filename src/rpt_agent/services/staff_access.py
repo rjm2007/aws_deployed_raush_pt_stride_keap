@@ -14,8 +14,10 @@ nobody writes the rule by hand. A row must pass both halves:
   .clinic` (exact in any case, else the one clinic whose name is in the words). Parity is tested in
   tests/test_office_access_integration.py: change both together.
 - A lead's services are those its case really names (`Directory.access_services`, same parity test):
-  a service's name or alias, a shortened name that can mean one service only, or every pelvic service
-  for a pelvic case that does not say female or male. Not the booking engine's matching: that one has
+  a service's name or alias alone or among other words ("PT eval"), a shortened name that can mean one
+  service only, or every pelvic service for a pelvic case that does not say female or male. A case
+  naming two ("PT / pelvic") is for whoever has either, but an exact name or alias means only what
+  it says ("Physical Therapy - Pelvic" is not also Physical Therapy). Not the booking engine's matching: that one has
   to pick a service, this one must not hide a patient on a guess.
 - A visit's office is the clinic the visit is at and its service the one it is booked as, not the
   lead's.
@@ -43,7 +45,18 @@ VAGUE_WORDS = ("evaluation", "health", "initial", "visit", "appointment", "sessi
                "therapy", "general", "follow", "patient", "consultation", "service", "female", "women",
                "womens", "woman", "ladies", "male", "mens")
 
-_SPACE = r"E' \t\n\r\f'"
+# Every kind of space pasted text brings along (no-break, ideographic, vertical tab ...). Written out so
+# that Postgres and Python (clinic_directory) agree; their own ideas of a space differ.
+SPACES_PATTERN = (r"[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+")
+
+# What stands between two services in one case ("PT / pelvic", "PT and pelvic floor"). Not a dash:
+# "Physical Therapy - Pelvic" is one service.
+SEPARATORS_SQL_PATTERN = (r"[/\\|,;&+\u000a-\u000d\u0085\u2028\u2029]|\m(?:and|or|plus|with)\M")
+
+
+def _spaced(sql: str) -> str:
+    """Lower case, one plain space between words, none around them (clinic_directory._spaced as SQL)."""
+    return f"btrim(regexp_replace(lower({sql}),'{SPACES_PATTERN}',' ','g'),' ')"
 
 
 def _letters(sql: str) -> str:
@@ -51,14 +64,16 @@ def _letters(sql: str) -> str:
 
 
 def _named(practice: str, text: str, which: str) -> str:
-    wanted, name = f"lower(btrim({text},{_SPACE}))", f"lower(btrim(o.name,{_SPACE}))"
     return (
-        "(select case when count(*) filter (where named.exact)>0 "
+        # The clinics once per query, not once per lead: nothing in here may depend on the lead.
+        f"(with o as materialized (select id,practice_id,is_active,{_spaced('name')} as name,"
+        f"{_letters('name')} as letters from booking_locations) "
+        "select case when count(*) filter (where named.exact)>0 "
         "then min(named.id) filter (where named.exact) when count(*)=1 then min(named.id) end "
-        f"from (select o.id,{name}={wanted} as exact from booking_locations o "
-        f"where o.practice_id={practice}{which} and {wanted}<>'' and ({name}={wanted} "
-        f"or ({_letters('o.name')}<>'' "
-        f"and strpos(' '||{_letters(text)}||' ',' '||{_letters('o.name')}||' ')>0))) named)"
+        f"from (select o.id,o.name=w.wanted as exact from (select {_spaced(text)} as wanted,"
+        f"' '||{_letters(text)}||' ' as words offset 0) w "
+        f"join o on o.practice_id={practice}{which} and w.wanted<>'' and (o.name=w.wanted "
+        "or (o.letters<>'' and strpos(w.words,' '||o.letters||' ')>0))) named)"
     )
 
 
@@ -120,31 +135,45 @@ def _gender(sql: str) -> str:
 
 def services_named_sql(practice: str, text: str, *, partial: bool = True) -> str:
     """The ids (bigint[]) of the active services `text` names, {} when it names none
-    (Directory.access_services as SQL). `partial` off for Stride's own words: an appointment type is
-    matched by its whole name only."""
-    wanted, name = f"lower(btrim({text},{_SPACE}))", "lower(ct.name)"
-    gender = _gender("w.wanted")
-    # A service is pelvic by its name or by any of its aliases.
-    pelvic = (f"({name} ~ '{PELVIC_SQL_PATTERN}' or exists(select 1 from unnest(ct.aliases) alias "
-              f"where lower(alias) ~ '{PELVIC_SQL_PATTERN}'))")
-    part = ("" if not partial else
-            f" when not w.pelvic and w.meaningful and strpos(' '||{_letters('ct.name')},' '||w.words)>0 "
-            "then 2")
+    (Directory.access_services as SQL). `partial` off for a Stride appointment type: only its whole
+    name counts, because one general type ("Physical Therapy Initial Evaluation") may cover several
+    of our services."""
+    wanted = "w.wanted"
+    # What is left to look for other services in, when a part of the case is pelvic.
+    rest = (f"case when v.wanted ~ '{PELVIC_SQL_PATTERN}' then (select string_agg(part,' ') "
+            f"from regexp_split_to_table(lower({text}),'{SEPARATORS_SQL_PATTERN}') part "
+            f"where part !~ '{PELVIC_SQL_PATTERN}') else v.wanted end")
     vague = ",".join(f"'{word}'" for word in VAGUE_WORDS)
+    contained = ("exists(select 1 from unnest(s.phrases) phrase where phrase<>'' "
+                 "and strpos(' '||w.rest||' ',' '||phrase||' ')>0)") if partial else "false"
+    shortened = "w.meaningful and strpos(' '||s.letters,' '||w.rest)>0" if partial else "false"
     return (
-        "array(select fit.id from (select ranked.id,ranked.rank,min(ranked.rank) over () as best,"
-        "count(*) over (partition by ranked.rank) as n from (select ct.id,case "
-        f"when w.pelvic and w.gender is null then case when {pelvic} then 0 end "
-        f"when {name}=w.wanted or w.wanted=any(select lower(alias) from unnest(ct.aliases) alias) then 0 "
-        f"when w.pelvic and {pelvic} and coalesce(w.gender={_gender(name)},true) then 1{part} end as rank "
-        f"from (select v.*,{gender.replace('w.', 'v.')} as gender,"
-        f"v.wanted ~ '{PELVIC_SQL_PATTERN}' as pelvic,"
-        "exists(select 1 from unnest(string_to_array(v.words,' ')) word where length(word)>=4 "
+        # The services once per query, not once per lead: nothing in here may depend on the lead.
+        "array(with s as materialized (select ct.id,ct.practice_id,"
+        f"{_spaced('ct.name')} as name,{_letters('ct.name')} as letters,"
+        f"array(select {_spaced('called')} from unnest(ct.aliases||ct.name) called) as names,"
+        f"array(select {_letters('called')} from unnest(ct.aliases||ct.name) called) as phrases,"
+        # A service is pelvic by its name or by any of its aliases.
+        "exists(select 1 from unnest(ct.aliases||ct.name) called "
+        f"where called ~* '{PELVIC_SQL_PATTERN}') as pelvic,{_gender('lower(ct.name)')} as gender "
+        "from case_types ct where ct.is_active) "
+        "select fit.id from (select s.id,s.pelvic,w.pelvic as asks_pelvic,w.gender,m.*,"
+        "bool_or(m.exact) over () as any_exact,bool_or(m.contained) over () as any_contained,"
+        "count(*) filter (where m.shortened) over () as n_shortened "
+        "from (select r.*,exists(select 1 from unnest(string_to_array(r.rest,' ')) word where length(word)>=4 "
         f"and not exists(select 1 from unnest(array[{vague}]) vague where starts_with(vague,word))) as meaningful "
-        f"from (select {wanted} as wanted,{_letters(text)} as words offset 0) v offset 0) w "
-        f"join case_types ct on ct.practice_id={practice} and ct.is_active and w.wanted<>''"
+        f"from (select v.wanted,v.wanted ~ '{PELVIC_SQL_PATTERN}' as pelvic,{_gender('v.wanted')} as gender,"
+        f"coalesce({_letters(rest)},'') as rest "
+        f"from (select {_spaced(text)} as wanted offset 0) v offset 0) r offset 0) w "
+        f"join s on s.practice_id={practice} and {wanted}<>'' cross join lateral (select "
+        f"{wanted}=any(s.names) as exact,"
+        "w.pelvic and s.pelvic and coalesce(w.gender=s.gender,true) as pelvic_fit,"
+        f"{contained} as contained,{shortened} as shortened offset 0) m) fit "
+        "where case when fit.any_exact then "
+        "case when fit.asks_pelvic and fit.gender is null then fit.pelvic else fit.exact end "
         # A shortened name counts only when it can mean one service.
-        ") ranked where ranked.rank is not null) fit where fit.rank=fit.best and (fit.rank<2 or fit.n=1))"
+        "else fit.pelvic_fit or fit.contained "
+        "or (fit.shortened and not fit.any_contained and fit.n_shortened=1) end)"
     )
 
 
@@ -180,7 +209,7 @@ def stride_visit_services_sql(visit: str = "sa") -> str:
                  f"where ours.practice_id={visit}.practice_id "
                  f"and ours.stride_appointment_id={visit}.stride_id order by ours.id desc limit 1)"),
         services_named_sql(f"{visit}.practice_id", f"{visit}.appointment_type", partial=False),
-        services_named_sql(f"{visit}.practice_id", case_title, partial=False),
+        services_named_sql(f"{visit}.practice_id", case_title),
         f"(select {lead_services_sql('linked')} from stride_patients sl join leads linked "
         f"on linked.id=sl.lead_id where sl.practice_id={visit}.practice_id "
         f"and sl.stride_id={visit}.patient_stride_id and sl.deleted_at is null limit 1)",

@@ -105,8 +105,10 @@ page counts on the next click. Admins manage people on the Team page.
   with all offices.
 - A person limited to services sees only leads whose case is one of them. An empty or unknown case is visible to
   everybody in that office; a pelvic case that does not say female or male is for everybody with a pelvic service.
+  A case naming two services ("PT and pelvic floor") is for people with either. An exact service name or alias
+  means only what it says ("Physical Therapy - Pelvic" is pelvic only).
 - A person who may open a lead sees all its visits, also those at another office or for another service, so
-  nobody books the patient twice. The calendar shows only visits of their own offices and services.
+  nobody books the patient twice (Overview and Appointments tab alike). The calendar shows only visits of their own offices and services.
 - Someone else's lead answers 404, the same as a lead that does not exist.
 - Only an admin can change global cadence/templates or permanently delete leads, cadence versions and templates.
 
